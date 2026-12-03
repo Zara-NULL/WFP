@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  test-and-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            build_dir: build/linux
+          - os: windows-latest
+            platform: windows
+            build_dir: build/windows
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake (Release)
+        run: cmake -S . -B ${{ matrix.build_dir }} -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build dynamic and static libraries
+        run: cmake --build ${{ matrix.build_dir }} --config Release --parallel
+
+      - name: Run static C++ and dynamic C ABI tests
+        run: ctest --test-dir ${{ matrix.build_dir }} -C Release --output-on-failure
+
+      - name: Stage Linux dynamic & static library bundles
+        if: matrix.platform == 'linux'
+        run: bash scripts/build-linux.sh
+
+      - name: Stage Windows dynamic & static library bundles
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $binDir = if (Test-Path "${{ matrix.build_dir }}\Release\wfp.dll") { "${{ matrix.build_dir }}\Release" } else { "${{ matrix.build_dir }}" }
+          New-Item -ItemType Directory -Force -Path dist/dynamic/lib/windows-x64, dist/dynamic/include/wfp, dist/static/lib/windows-x64, dist/static/include/wfp | Out-Null
+          Copy-Item -Force "$binDir\wfp.dll", "$binDir\wfp.lib", "src\core\wfp.def" dist/dynamic/lib/windows-x64/
+          Copy-Item -Force "include\wfp\wfp_c.h" dist/dynamic/include/wfp/
+          Copy-Item -Recurse -Force bindings dist/dynamic/bindings
+          Copy-Item -Force "$binDir\wfp_static.lib" dist/static/lib/windows-x64/
+          Copy-Item -Force include\wfp\* dist/static/include/wfp/
+          Copy-Item -Recurse -Force bindings dist/static/bindings
+
+      - name: Upload dynamic library distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}-dynamic
+          path: dist/dynamic
+          if-no-files-found: error
+
+      - name: Upload static library distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}-static
+          path: dist/static
+          if-no-files-found: error

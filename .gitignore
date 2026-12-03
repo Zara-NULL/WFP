@@ -1,0 +1,43 @@
+# CMake / C++ build outputs
+/build/
+/out/
+/cmake-build-*/
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.obj
+*.o
+*.lib
+*.a
+*.pdb
+*.ilk
+*.exp
+
+# Secrets & runtime config files (NEVER commit real keys)
+server-key.json
+client-deriv.json
+key.json
+*.key.json
+keys/
+*.pem
+*.key
+.env
+.env.*
+
+# Logs & runtime artifacts
+*.log
+logs/
+tmp/
+dist/
+coverage/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
