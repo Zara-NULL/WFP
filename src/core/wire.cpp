@@ -50,6 +50,43 @@ inline void write_le64(uint8_t* p, uint64_t v) {
     }
 }
 
+inline uint64_t rotl64_sip(uint64_t x, int b) {
+    return (x << b) | (x >> (64 - b));
+}
+
+inline uint64_t siphash24_16bytes(uint64_t k0, uint64_t k1, const uint8_t in[16]) {
+    uint64_t v0 = 0x736f6d6570736575ULL ^ k0;
+    uint64_t v1 = 0x646f72616e646f6dULL ^ k1;
+    uint64_t v2 = 0x6c7967656e657261ULL ^ k0;
+    uint64_t v3 = 0x7465646279746573ULL ^ k1;
+
+    auto sipround = [&]() {
+        v0 += v1; v1 = rotl64_sip(v1, 13); v1 ^= v0; v0 = rotl64_sip(v0, 32);
+        v2 += v3; v3 = rotl64_sip(v3, 16); v3 ^= v2;
+        v0 += v3; v3 = rotl64_sip(v3, 21); v3 ^= v0;
+        v2 += v1; v1 = rotl64_sip(v1, 17); v1 ^= v2; v2 = rotl64_sip(v2, 32);
+    };
+
+    uint64_t m0 = read_le64(in);
+    v3 ^= m0;
+    sipround(); sipround();
+    v0 ^= m0;
+
+    uint64_t m1 = read_le64(in + 8);
+    v3 ^= m1;
+    sipround(); sipround();
+    v0 ^= m1;
+
+    uint64_t b = static_cast<uint64_t>(16) << 56;
+    v3 ^= b;
+    sipround(); sipround();
+    v0 ^= b;
+
+    v2 ^= 0xff;
+    sipround(); sipround(); sipround(); sipround();
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
 inline Bytes12 cell_nonce(uint32_t epoch, uint64_t ctr) {
     Bytes12 out{};
     out[0] = static_cast<uint8_t>((epoch >> 24) & 0xFF);
@@ -60,6 +97,17 @@ inline Bytes12 cell_nonce(uint32_t epoch, uint64_t ctr) {
         out[4 + i] = static_cast<uint8_t>((ctr >> ((7 - i) * 8)) & 0xFF);
     }
     return out;
+}
+
+Bytes32 derive_legacy_cell_key(const DerivArray& deriv, const Bytes16& salt1, const char* tag13) {
+    uint8_t dbytes[32];
+    deriv_to_bytes(deriv, dbytes);
+    uint8_t ctx[13 + 16]{};
+    std::memcpy(ctx, tag13, 13);
+    std::memcpy(ctx + 13, salt1.data(), 16);
+    Bytes32 key = blake2s_256_keyed(dbytes, 32, ctx, sizeof(ctx));
+    secure_zero(dbytes, sizeof(dbytes));
+    return key;
 }
 
 uint8_t h1_tlen_mask(const Bytes16& salt) {
@@ -92,13 +140,13 @@ void h1_id_mask(const Bytes16& salt, uint8_t out40[40]) {
 Bytes8 h1_compute_mark(const Bytes16& salt, const uint8_t* title, size_t tlen, const DerivArray& deriv, uint8_t dir) {
     uint8_t dbytes[32];
     deriv_to_bytes(deriv, dbytes);
-    std::vector<uint8_t> in(10 + tlen + 16 + 32 + 1);
+    std::vector<uint8_t> in(10 + tlen + 16 + 1);
     std::memcpy(in.data(), "WFP2/mark!", 10);
     if (tlen > 0) std::memcpy(in.data() + 10, title, tlen);
     std::memcpy(in.data() + 10 + tlen, salt.data(), 16);
-    std::memcpy(in.data() + 10 + tlen + 16, dbytes, 32);
     in.back() = dir;
-    Bytes32 d = blake2s_256(in.data(), in.size());
+    Bytes32 d = blake2s_256_keyed(dbytes, 32, in.data(), in.size());
+    secure_zero(dbytes, sizeof(dbytes));
     Bytes8 out{};
     std::memcpy(out.data(), d.data(), 8);
     return out;
@@ -110,7 +158,7 @@ void push_tlv(std::vector<uint8_t>& out, uint8_t ty, const uint8_t* val, size_t 
     write_le16(lb, static_cast<uint16_t>(len));
     out.push_back(lb[0]);
     out.push_back(lb[1]);
-    out.insert(out.end(), val, val + len);
+    if (len > 0) out.insert(out.end(), val, val + len);
 }
 
 struct TlvSpan {
@@ -225,25 +273,60 @@ AddrBlock AddrBlock::decode(const uint8_t in[24]) {
     return ab;
 }
 
-// ---------- ReplayCache ----------
+// ---------- ReplayCache (Bounded + Keyed SipHash-2-4 + 660s Default Window) ----------
+size_t ReplayCache::SipKeyHash::operator()(const Bytes16& b) const noexcept {
+    return static_cast<size_t>(siphash24_16bytes(k0, k1, b.data()));
+}
+
+ReplayCache::ReplayCache(std::chrono::seconds window, size_t max_entries)
+    : window_(window),
+      max_entries_(std::max<size_t>(1, max_entries)),
+      seen_(0, SipKeyHash{csprng_u64(), csprng_u64()}) {}
+
+void ReplayCache::prune_locked(std::chrono::steady_clock::time_point now) {
+    while (!order_.empty()) {
+        const auto& front = order_.front();
+        if (front.first > now && seen_.size() <= max_entries_) {
+            break;
+        }
+        auto it = seen_.find(front.second);
+        if (it != seen_.end() && it->second <= front.first) {
+            seen_.erase(it);
+        }
+        order_.pop_front();
+    }
+}
+
 bool ReplayCache::contains(const Bytes16& item) {
     auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = seen_.begin(); it != seen_.end();) {
-        if (it->second <= now) it = seen_.erase(it);
-        else ++it;
-    }
-    return seen_.find(item) != seen_.end();
+    prune_locked(now);
+    auto it = seen_.find(item);
+    return it != seen_.end() && it->second > now;
 }
 
 void ReplayCache::insert(const Bytes16& item) {
     auto now = std::chrono::steady_clock::now();
+    auto exp = now + window_;
     std::lock_guard<std::mutex> lk(mu_);
-    for (auto it = seen_.begin(); it != seen_.end();) {
-        if (it->second <= now) it = seen_.erase(it);
-        else ++it;
+    prune_locked(now);
+    while (seen_.size() >= max_entries_ && !order_.empty()) {
+        const auto& front = order_.front();
+        auto it = seen_.find(front.second);
+        if (it != seen_.end() && it->second <= front.first) {
+            seen_.erase(it);
+        }
+        order_.pop_front();
     }
-    seen_[item] = now + window_;
+    seen_[item] = exp;
+    order_.emplace_back(exp, item);
+}
+
+size_t ReplayCache::size() {
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(mu_);
+    prune_locked(now);
+    return seen_.size();
 }
 
 // ---------- RateLimiter ----------
@@ -362,6 +445,7 @@ BuiltH1 build_h1(const H1Request& req) {
     for (int i = 0; i < 40; ++i) {
         out.packet[27 + tlen + i] = id_block[i] ^ id_mask[i];
     }
+    secure_zero(id_block, sizeof(id_block));
 
     std::memcpy(out.packet.data() + hdr_len, req_plain.data(), req_plain.size());
     client_deriv_keystream(req.deriv_array, out.salt, 0, out.packet.data() + hdr_len, req_plain.size());
@@ -401,13 +485,13 @@ ParseH1Result try_parse_h1(const uint8_t* buf,
         }
         uint64_t client_id = read_le64(id_block);
         DerivArray deriv = bytes_to_deriv(id_block + 8);
+        secure_zero(id_block, sizeof(id_block));
 
         Bytes8 expected_mark = h1_compute_mark(salt, buf + 1, tlen, deriv, 0x01);
         if (!ct_equal(buf + 17 + tlen, expected_mark.data(), 8)) {
             continue;
         }
 
-        // First server-side security gate: compare DerivArray with ServiceKey
         if (!verify_deriv_array(deriv, client_id, service_key)) {
             return {ParseStatus::Fail, "deriv_verify_fail", {}};
         }
@@ -494,6 +578,7 @@ ParseH1Result try_parse_h1(const uint8_t* buf,
             std::memcpy(rlc.data(), tlvs[tlv_req::RESUME_LC].ptr, 16);
             ok.req.resume_lc = rlc;
         }
+        secure_zero(plain.data(), plain.size());
         return {ParseStatus::Ok, "ok", std::move(ok)};
     }
 
@@ -566,6 +651,7 @@ BuiltH2 build_h2(const H2Reply& rep) {
 
     Bytes16 tag = client_deriv_mac(rep.deriv_array, out.packet.data(), hdr_len, out.packet.data() + hdr_len, rep_plain.size());
     std::memcpy(out.packet.data() + hdr_len + rep_plain.size(), tag.data(), 16);
+    secure_zero(rep_plain.data(), rep_plain.size());
     return out;
 }
 
@@ -632,13 +718,14 @@ ParseH2Result try_parse_h2(const uint8_t* buf,
         if (tlvs.count(tlv_rep::EPOCH_TAG) && tlvs[tlv_rep::EPOCH_TAG].len == 4) {
             ok.rep.epoch_tag = read_le32(tlvs[tlv_rep::EPOCH_TAG].ptr);
         }
+        secure_zero(plain.data(), plain.size());
         return {ParseStatus::Ok, std::move(ok)};
     }
 
     return {ParseStatus::Fail, {}};
 }
 
-// ---------- Single-Packet C-Cell & S-Cell ----------
+// ---------- Single-Packet C-Cell & S-Cell (True Single-Pass Wire AES-256-GCM) ----------
 size_t encode_c_cell_into(std::vector<uint8_t>& out,
                           const DerivArray& deriv,
                           const Bytes16& salt1,
@@ -651,7 +738,6 @@ size_t encode_c_cell_into(std::vector<uint8_t>& out,
                           PaddingProfile profile,
                           size_t max_cell,
                           size_t& out_pad_len) {
-    // Inner: FLAGS(1) | CODE(4) | DERIV_CHK(4) | SID(2) | BLEN(2) | DERIV_ARRAY(32) | BODY | PAD
     constexpr size_t fixed_inner = 13 + 32;
     size_t effective_len = fixed_inner + body_len;
     size_t pad_len = compute_pad_len(effective_len, profile, max_cell, kMinCell);
@@ -686,9 +772,11 @@ size_t encode_c_cell_into(std::vector<uint8_t>& out,
         csprng_bytes(inner + 45 + body_len, pad_len);
     }
 
-    client_deriv_keystream(deriv, salt1, ctr, inner, inner_len);
-    Bytes16 tag = client_deriv_mac(deriv, p, 6, inner, inner_len);
-    std::memcpy(p + 6 + inner_len, tag.data(), 16);
+    Bytes32 cell_key = derive_legacy_cell_key(deriv, salt1, "WFP2/legacy-c");
+    Aes256GcmKey gcm(cell_key.data());
+    secure_zero(cell_key.data(), cell_key.size());
+    Bytes12 nonce = cell_nonce(0, ctr);
+    gcm.seal_detached(nonce.data(), p, 6, inner, inner_len, p + 6 + inner_len);
     return total_len;
 }
 
@@ -705,7 +793,6 @@ size_t encode_s_cell_into(std::vector<uint8_t>& out,
                           PaddingProfile profile,
                           size_t max_cell,
                           size_t& out_pad_len) {
-    // Inner: FLAGS(1) | CODE(4) | AF4(4) | SID(2) | BLEN(2) | BODY | AF(8) | PAD
     Bytes8 af = srv_keys.compute_af(flags_val, srv_keys.code_s2c, sid, ctr, body, body_len);
     size_t effective_len = 13 + body_len + 8;
     size_t pad_len = compute_pad_len(effective_len, profile, max_cell, kMinCell);
@@ -742,17 +829,11 @@ size_t encode_s_cell_into(std::vector<uint8_t>& out,
         csprng_bytes(inner + 21 + body_len, pad_len);
     }
 
-    // Server-side AES-256-GCM encryption + authentication step using combined key
-    Bytes12 gcm_nonce = cell_nonce(epoch, ctr);
-    uint8_t srv_tag[16]{};
-    srv_keys.vk_s2c.seal_detached(gcm_nonce.data(), p, 6, inner, inner_len, srv_tag);
-    // Server decrypts its internal GCM seal into final client-deliverable deriv-framed S-Cell
-    // (or in multi-hop, relay opens with vk_s2c; client receives zero-key deriv-framed S-Cell)
-    srv_keys.vk_s2c.open_detached(gcm_nonce.data(), p, 6, inner, inner_len, srv_tag);
-
-    client_deriv_keystream(deriv, salt1, wire_ctr, inner, inner_len);
-    Bytes16 tag = client_deriv_mac(deriv, p, 6, inner, inner_len);
-    std::memcpy(p + 6 + inner_len, tag.data(), 16);
+    Bytes32 cell_key = derive_legacy_cell_key(deriv, salt1, "WFP2/legacy-s");
+    Aes256GcmKey gcm(cell_key.data());
+    secure_zero(cell_key.data(), cell_key.size());
+    Bytes12 gcm_nonce = cell_nonce(epoch, wire_ctr);
+    gcm.seal_detached(gcm_nonce.data(), p, 6, inner, inner_len, p + 6 + inner_len);
     return total_len;
 }
 
@@ -789,12 +870,13 @@ DecodeCellResult decode_c_cell_server(uint8_t* buf,
     }
 
     uint8_t* inner = buf + 6;
-    Bytes16 expected_mac = client_deriv_mac(expected_deriv, buf, 6, inner, inner_len);
-    if (!ct_equal(buf + 6 + inner_len, expected_mac.data(), 16)) {
-        return {ParseStatus::Fail, "mac_fail", {}};
+    Bytes32 cell_key = derive_legacy_cell_key(expected_deriv, salt1, "WFP2/legacy-c");
+    Aes256GcmKey gcm(cell_key.data());
+    secure_zero(cell_key.data(), cell_key.size());
+    Bytes12 gcm_nonce = cell_nonce(epoch, ctr);
+    if (!gcm.open_detached(gcm_nonce.data(), buf, 6, inner, inner_len, buf + 6 + inner_len)) {
+        return {ParseStatus::Fail, "gcm_fail", {}};
     }
-
-    client_deriv_keystream(expected_deriv, salt1, ctr, inner, inner_len);
 
     uint8_t flags_val = inner[0];
     if (!ct_equal(inner + 1, srv_keys.code_c2s.data(), 4)) {
@@ -802,7 +884,6 @@ DecodeCellResult decode_c_cell_server(uint8_t* buf,
     }
     DerivArray rx_deriv = bytes_to_deriv(inner + 13);
 
-    // Mandatory server check: compare embedded DerivArray against ServiceKey
     if (!verify_deriv_array(rx_deriv, client_id, service_key)) {
         return {ParseStatus::Fail, "deriv_verify_fail", {}};
     }
@@ -815,14 +896,6 @@ DecodeCellResult decode_c_cell_server(uint8_t* buf,
     uint16_t blen = read_le16(inner + 11);
     if (45 + static_cast<size_t>(blen) > inner_len) {
         return {ParseStatus::Fail, "bad_inner", {}};
-    }
-
-    // Server-side AES-256-GCM encryption/decryption processing using combined ServerSessionKeys
-    Bytes12 gcm_nonce = cell_nonce(epoch, ctr);
-    uint8_t gcm_tag[16]{};
-    srv_keys.vk_c2s.seal_detached(gcm_nonce.data(), buf, 6, inner + 45, blen, gcm_tag);
-    if (!srv_keys.vk_c2s.open_detached(gcm_nonce.data(), buf, 6, inner + 45, blen, gcm_tag)) {
-        return {ParseStatus::Fail, "gcm_fail", {}};
     }
 
     DecodedCell ok;
@@ -871,12 +944,13 @@ DecodeCellResult decode_s_cell_client(uint8_t* buf,
     }
 
     uint8_t* inner = buf + 6;
-    Bytes16 expected_mac = client_deriv_mac(deriv, buf, 6, inner, inner_len);
-    if (!ct_equal(buf + 6 + inner_len, expected_mac.data(), 16)) {
-        return {ParseStatus::Fail, "mac_fail", {}};
+    Bytes32 cell_key = derive_legacy_cell_key(deriv, salt1, "WFP2/legacy-s");
+    Aes256GcmKey gcm(cell_key.data());
+    secure_zero(cell_key.data(), cell_key.size());
+    Bytes12 gcm_nonce = cell_nonce(0, wire_ctr);
+    if (!gcm.open_detached(gcm_nonce.data(), buf, 6, inner, inner_len, buf + 6 + inner_len)) {
+        return {ParseStatus::Fail, "gcm_fail", {}};
     }
-
-    client_deriv_keystream(deriv, salt1, wire_ctr, inner, inner_len);
 
     uint8_t flags_val = inner[0];
     if (!ct_equal(inner + 1, expected_code_s2c.data(), 4)) {
@@ -896,6 +970,252 @@ DecodeCellResult decode_s_cell_client(uint8_t* buf,
     ok.body_len = blen;
     ok.pad_len = inner_len - (21 + blen);
     ok.af_valid = ct_equal(inner + 5, inner + 13 + blen, 4);
+    return {ParseStatus::Ok, "ok", ok};
+}
+
+// ---------- High-Speed End-to-End Session Cell Codecs (DirectionalCellKeys) ----------
+
+size_t encode_c_cell_into(std::vector<uint8_t>& out,
+                          const DerivArray& deriv,
+                          const DirectionalCellKeys& tx_keys,
+                          uint32_t epoch,
+                          uint64_t ctr,
+                          uint8_t flags_val,
+                          uint16_t sid,
+                          const uint8_t* body,
+                          size_t body_len,
+                          PaddingProfile profile,
+                          size_t max_cell,
+                          size_t& out_pad_len) {
+    constexpr size_t fixed_inner = 13 + 32;
+    size_t effective_len = fixed_inner + body_len;
+    size_t pad_len = compute_pad_len(effective_len, profile, max_cell, kMinCell);
+    size_t inner_len = effective_len + pad_len;
+    size_t total_len = 22 + inner_len;
+    out_pad_len = pad_len;
+
+    Bytes4 ctag{};
+    uint16_t len_mask = 0;
+    tx_keys.fast_ctag_and_mask(ctr, ctag, len_mask);
+    uint16_t lmask = static_cast<uint16_t>(total_len - 16) ^ len_mask;
+
+    size_t start = out.size();
+    out.resize(start + total_len);
+    uint8_t* p = out.data() + start;
+
+    std::memcpy(p, ctag.data(), 4);
+    write_le16(p + 4, lmask);
+
+    uint8_t* inner = p + 6;
+    inner[0] = flags_val;
+    std::memcpy(inner + 1, tx_keys.code.data(), 4);
+    Bytes4 dchk = client_deriv_chk(deriv, ctr, tx_keys.code);
+    std::memcpy(inner + 5, dchk.data(), 4);
+    write_le16(inner + 9, sid);
+    write_le16(inner + 11, static_cast<uint16_t>(body_len));
+    deriv_to_bytes(deriv, inner + 13);
+    if (body_len > 0) {
+        std::memcpy(inner + 45, body, body_len);
+    }
+    if (pad_len > 0) {
+        csprng_bytes(inner + 45 + body_len, pad_len);
+    }
+
+    Bytes12 gcm_nonce = cell_nonce(epoch, ctr);
+    tx_keys.gcm.seal_detached(gcm_nonce.data(), p, 6, inner, inner_len, p + 6 + inner_len);
+    return total_len;
+}
+
+size_t encode_s_cell_into(std::vector<uint8_t>& out,
+                          const DirectionalCellKeys& tx_keys,
+                          uint32_t epoch,
+                          uint64_t ctr,
+                          uint8_t flags_val,
+                          uint16_t sid,
+                          const uint8_t* body,
+                          size_t body_len,
+                          PaddingProfile profile,
+                          size_t max_cell,
+                          size_t& out_pad_len) {
+    Bytes8 af = tx_keys.compute_af(flags_val, sid, ctr, body, body_len);
+    size_t effective_len = 13 + body_len + 8;
+    size_t pad_len = compute_pad_len(effective_len, profile, max_cell, kMinCell);
+    size_t inner_len = effective_len + pad_len;
+    size_t total_len = 22 + inner_len;
+    out_pad_len = pad_len;
+
+    constexpr uint64_t kS2CDomainBit = 0x8000000000000000ULL;
+    uint64_t wire_ctr = ctr | kS2CDomainBit;
+
+    Bytes4 ctag{};
+    uint16_t len_mask = 0;
+    tx_keys.fast_ctag_and_mask(wire_ctr, ctag, len_mask);
+    uint16_t lmask = static_cast<uint16_t>(total_len - 16) ^ len_mask;
+
+    size_t start = out.size();
+    out.resize(start + total_len);
+    uint8_t* p = out.data() + start;
+
+    std::memcpy(p, ctag.data(), 4);
+    write_le16(p + 4, lmask);
+
+    uint8_t* inner = p + 6;
+    inner[0] = flags_val;
+    std::memcpy(inner + 1, tx_keys.code.data(), 4);
+    std::memcpy(inner + 5, af.data(), 4);
+    write_le16(inner + 9, sid);
+    write_le16(inner + 11, static_cast<uint16_t>(body_len));
+    if (body_len > 0) {
+        std::memcpy(inner + 13, body, body_len);
+    }
+    std::memcpy(inner + 13 + body_len, af.data(), 8);
+    if (pad_len > 0) {
+        csprng_bytes(inner + 21 + body_len, pad_len);
+    }
+
+    Bytes12 gcm_nonce = cell_nonce(epoch, wire_ctr);
+    tx_keys.gcm.seal_detached(gcm_nonce.data(), p, 6, inner, inner_len, p + 6 + inner_len);
+    return total_len;
+}
+
+DecodeCellResult decode_c_cell_server(uint8_t* buf,
+                                      size_t len,
+                                      const DerivArray& expected_deriv,
+                                      uint64_t client_id,
+                                      const ServiceKey& service_key,
+                                      const DirectionalCellKeys& rx_keys,
+                                      uint32_t epoch,
+                                      uint64_t ctr,
+                                      size_t max_cell) {
+    if (len < 6) return {ParseStatus::NeedMore, "need_more", {}};
+
+    Bytes4 expected_ctag{};
+    uint16_t len_mask = 0;
+    rx_keys.fast_ctag_and_mask(ctr, expected_ctag, len_mask);
+    if (!ct_equal(buf, expected_ctag.data(), 4)) {
+        return {ParseStatus::Fail, "ctag_fail", {}};
+    }
+
+    size_t total_len = (read_le16(buf + 4) ^ len_mask) + 16;
+    if (total_len < kMinCell || total_len > max_cell) {
+        return {ParseStatus::Fail, "bad_len", {}};
+    }
+    if (len < total_len) {
+        return {ParseStatus::NeedMore, "need_more", {}};
+    }
+
+    size_t inner_len = total_len - 22;
+    if (inner_len < 45) {
+        return {ParseStatus::Fail, "bad_inner", {}};
+    }
+
+    uint8_t* inner = buf + 6;
+    Bytes12 gcm_nonce = cell_nonce(epoch, ctr);
+    if (!rx_keys.gcm.open_detached(gcm_nonce.data(), buf, 6, inner, inner_len, buf + 6 + inner_len)) {
+        return {ParseStatus::Fail, "gcm_fail", {}};
+    }
+
+    uint8_t flags_val = inner[0];
+    if (!ct_equal(inner + 1, rx_keys.code.data(), 4)) {
+        return {ParseStatus::Fail, "bad_code", {}};
+    }
+    DerivArray rx_deriv = bytes_to_deriv(inner + 13);
+
+    uint8_t rx_b[32], exp_b[32];
+    deriv_to_bytes(rx_deriv, rx_b);
+    deriv_to_bytes(expected_deriv, exp_b);
+    bool same_deriv = ct_equal(rx_b, exp_b, 32);
+    secure_zero(rx_b, sizeof(rx_b));
+    secure_zero(exp_b, sizeof(exp_b));
+    if (!same_deriv || !verify_deriv_array(rx_deriv, client_id, service_key)) {
+        return {ParseStatus::Fail, "deriv_verify_fail", {}};
+    }
+
+    Bytes4 expected_dchk = client_deriv_chk(rx_deriv, ctr, rx_keys.code);
+    if (!ct_equal(inner + 5, expected_dchk.data(), 4)) {
+        return {ParseStatus::Fail, "bad_deriv_chk", {}};
+    }
+
+    uint16_t sid = read_le16(inner + 9);
+    uint16_t blen = read_le16(inner + 11);
+    if (45 + static_cast<size_t>(blen) > inner_len) {
+        return {ParseStatus::Fail, "bad_inner", {}};
+    }
+
+    DecodedCell ok;
+    ok.consumed = total_len;
+    ok.flags = flags_val;
+    ok.sid = sid;
+    ok.body_offset = 6 + 45;
+    ok.body_len = blen;
+    ok.pad_len = inner_len - (45 + blen);
+    ok.deriv_array = rx_deriv;
+    ok.deriv_verified = true;
+    ok.af_valid = true;
+    return {ParseStatus::Ok, "ok", ok};
+}
+
+DecodeCellResult decode_s_cell_client(uint8_t* buf,
+                                      size_t len,
+                                      const DirectionalCellKeys& rx_keys,
+                                      uint32_t epoch,
+                                      uint64_t ctr,
+                                      size_t max_cell) {
+    if (len < 6) return {ParseStatus::NeedMore, "need_more", {}};
+
+    constexpr uint64_t kS2CDomainBit = 0x8000000000000000ULL;
+    uint64_t wire_ctr = ctr | kS2CDomainBit;
+
+    Bytes4 expected_ctag{};
+    uint16_t len_mask = 0;
+    rx_keys.fast_ctag_and_mask(wire_ctr, expected_ctag, len_mask);
+    if (!ct_equal(buf, expected_ctag.data(), 4)) {
+        return {ParseStatus::Fail, "ctag_fail", {}};
+    }
+
+    size_t total_len = (read_le16(buf + 4) ^ len_mask) + 16;
+    if (total_len < kMinCell || total_len > max_cell) {
+        return {ParseStatus::Fail, "bad_len", {}};
+    }
+    if (len < total_len) {
+        return {ParseStatus::NeedMore, "need_more", {}};
+    }
+
+    size_t inner_len = total_len - 22;
+    if (inner_len < 21) {
+        return {ParseStatus::Fail, "bad_inner", {}};
+    }
+
+    uint8_t* inner = buf + 6;
+    Bytes12 gcm_nonce = cell_nonce(epoch, wire_ctr);
+    if (!rx_keys.gcm.open_detached(gcm_nonce.data(), buf, 6, inner, inner_len, buf + 6 + inner_len)) {
+        return {ParseStatus::Fail, "gcm_fail", {}};
+    }
+
+    uint8_t flags_val = inner[0];
+    if (!ct_equal(inner + 1, rx_keys.code.data(), 4)) {
+        return {ParseStatus::Fail, "bad_code", {}};
+    }
+    uint16_t sid = read_le16(inner + 9);
+    uint16_t blen = read_le16(inner + 11);
+    if (21 + static_cast<size_t>(blen) > inner_len) {
+        return {ParseStatus::Fail, "bad_inner", {}};
+    }
+
+    // Real HMAC-SHA256 AF verification on client using shared rx_keys.af_key (zero fake self-compare)
+    Bytes8 expected_af = rx_keys.compute_af(flags_val, sid, ctr, inner + 13, blen);
+    bool af_full_ok = ct_equal(inner + 13 + blen, expected_af.data(), 8);
+    bool af_prefix_ok = ct_equal(inner + 5, expected_af.data(), 4);
+    secure_zero(expected_af.data(), expected_af.size());
+
+    DecodedCell ok;
+    ok.consumed = total_len;
+    ok.flags = flags_val;
+    ok.sid = sid;
+    ok.body_offset = 6 + 13;
+    ok.body_len = blen;
+    ok.pad_len = inner_len - (21 + blen);
+    ok.af_valid = af_full_ok && af_prefix_ok;
     return {ParseStatus::Ok, "ok", ok};
 }
 

@@ -41,6 +41,7 @@ struct ServerConfig {
     ProbeMode probe_mode = ProbeMode::Silent;
     std::string decoy_addr;
     bool circuit_only = false;
+    bool block_private_targets = false; // Set true in production edge deployments to block RFC1918/loopback SSRF
     std::string exit_addr;
     PaddingProfile profile = PaddingProfile::Balanced;
     bool keepalive_enabled = true;

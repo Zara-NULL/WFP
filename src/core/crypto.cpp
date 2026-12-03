@@ -1,17 +1,29 @@
 #include "wfp/crypto.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
+#include <stdexcept>
+#include <utility>
 
 #if defined(_WIN32)
 #include <windows.h>
 #include <bcrypt.h>
 #include <intrin.h>
+#ifndef BCRYPT_SUCCESS
+#define BCRYPT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
+#endif
 #else
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(__linux__) && defined(__has_include)
+#if __has_include(<sys/random.h>)
+#include <sys/random.h>
+#define WFP_HAS_GETRANDOM 1
+#endif
+#endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #endif
@@ -42,6 +54,12 @@ inline void store_be32(uint8_t* p, uint32_t v) {
     p[3] = static_cast<uint8_t>(v & 0xFF);
 }
 
+inline void store_be64(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        p[i] = static_cast<uint8_t>((v >> ((7 - i) * 8)) & 0xFF);
+    }
+}
+
 inline uint32_t load_le32(const uint8_t* p) {
     return static_cast<uint32_t>(p[0]) |
            (static_cast<uint32_t>(p[1]) << 8) |
@@ -56,8 +74,18 @@ inline void store_le32(uint8_t* p, uint32_t v) {
     p[3] = static_cast<uint8_t>((v >> 24) & 0xFF);
 }
 
-inline uint64_t rotl64(uint64_t x, int r) {
-    return (x << r) | (x >> (64 - r));
+inline uint64_t load_le64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<uint64_t>(p[i]) << (i * 8);
+    }
+    return v;
+}
+
+inline void store_le64(uint8_t* p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        p[i] = static_cast<uint8_t>((v >> (i * 8)) & 0xFF);
+    }
 }
 
 inline uint32_t rotr32(uint32_t x, int r) {
@@ -73,6 +101,11 @@ struct Sha256Ctx {
     uint64_t total_bits = 0;
     uint8_t buf[64]{};
     size_t buf_len = 0;
+
+    ~Sha256Ctx() {
+        secure_zero(state, sizeof(state));
+        secure_zero(buf, sizeof(buf));
+    }
 
     void compress(const uint8_t block[64]) {
         static constexpr uint32_t K[64] = {
@@ -108,6 +141,7 @@ struct Sha256Ctx {
         }
         state[0] += a; state[1] += b; state[2] += c; state[3] += d;
         state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+        secure_zero(w, sizeof(w));
     }
 
     void update(const uint8_t* data, size_t len) {
@@ -153,15 +187,35 @@ struct Sha256Ctx {
     }
 };
 
-// ---------- BLAKE2s-256 ----------
+// ---------- BLAKE2s-256 (Keyless + RFC 7693 Keyed) ----------
 struct Blake2sCtx {
-    uint32_t h[8]{
-        0x6a09e667u ^ 0x01010020u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-    };
+    uint32_t h[8]{};
     uint64_t t = 0;
     uint8_t buf[64]{};
     size_t buf_len = 0;
+
+    explicit Blake2sCtx(const uint8_t* key = nullptr, size_t key_len = 0) {
+        static constexpr uint32_t IV0[8] = {
+            0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+            0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+        };
+        if (key_len > 32) {
+            throw std::invalid_argument("BLAKE2s key length must be <= 32");
+        }
+        std::memcpy(h, IV0, sizeof(h));
+        h[0] ^= 0x01010020u | (static_cast<uint32_t>(key_len) << 8);
+        if (key && key_len > 0) {
+            uint8_t kblock[64]{};
+            std::memcpy(kblock, key, key_len);
+            update(kblock, 64);
+            secure_zero(kblock, sizeof(kblock));
+        }
+    }
+
+    ~Blake2sCtx() {
+        secure_zero(h, sizeof(h));
+        secure_zero(buf, sizeof(buf));
+    }
 
     void compress(const uint8_t block[64], bool last) {
         static constexpr uint32_t IV[8] = {
@@ -216,6 +270,8 @@ struct Blake2sCtx {
         for (int i = 0; i < 8; ++i) {
             h[i] ^= v[i] ^ v[i + 8];
         }
+        secure_zero(m, sizeof(m));
+        secure_zero(v, sizeof(v));
     }
 
     void update(const uint8_t* data, size_t len) {
@@ -247,28 +303,43 @@ struct Blake2sCtx {
     }
 };
 
-// ---------- Portable AES-256 fallback ----------
-constexpr uint8_t SBOX[256] = {
-    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
-    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
-    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
-    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
-    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
-    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
-    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
-    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
-    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
-    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
-    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
-    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
-    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
-    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
-    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
-    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
-};
+// ---------- Constant-Time Portable AES-256 & GHASH (No Secret-Indexed S-Box / No Secret Branches) ----------
+inline uint8_t gf256_mul_ct(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    for (int i = 0; i < 8; ++i) {
+        uint8_t mask = static_cast<uint8_t>(0u - (b & 1u));
+        p ^= static_cast<uint8_t>(a & mask);
+        uint8_t hi = static_cast<uint8_t>(0u - ((a >> 7) & 1u));
+        a = static_cast<uint8_t>((a << 1) ^ (0x1bu & hi));
+        b >>= 1;
+    }
+    return p;
+}
 
-inline uint8_t xtime(uint8_t x) {
-    return static_cast<uint8_t>((x << 1) ^ ((x & 0x80) ? 0x1b : 0x00));
+inline uint8_t sbox_ct(uint8_t x) {
+    // Multiplicative inverse in GF(2^8) via x^254 (0 -> 0), completely branchless & table-free
+    uint8_t x2 = gf256_mul_ct(x, x);
+    uint8_t x3 = gf256_mul_ct(x2, x);
+    uint8_t x6 = gf256_mul_ct(x3, x3);
+    uint8_t x12 = gf256_mul_ct(x6, x6);
+    uint8_t x15 = gf256_mul_ct(x12, x3);
+    uint8_t x30 = gf256_mul_ct(x15, x15);
+    uint8_t x60 = gf256_mul_ct(x30, x30);
+    uint8_t x120 = gf256_mul_ct(x60, x60);
+    uint8_t x240 = gf256_mul_ct(x120, x120);
+    uint8_t inv = gf256_mul_ct(gf256_mul_ct(x240, x12), x2);
+    return static_cast<uint8_t>(
+        inv ^
+        ((inv << 1) | (inv >> 7)) ^
+        ((inv << 2) | (inv >> 6)) ^
+        ((inv << 3) | (inv >> 5)) ^
+        ((inv << 4) | (inv >> 4)) ^
+        0x63u);
+}
+
+inline uint8_t xtime_ct(uint8_t x) {
+    uint8_t hi = static_cast<uint8_t>(0u - ((x >> 7) & 1u));
+    return static_cast<uint8_t>((x << 1) ^ (0x1bu & hi));
 }
 
 void aes256_expand_portable(const uint8_t key[32], uint8_t rk[15][16]) {
@@ -278,29 +349,30 @@ void aes256_expand_portable(const uint8_t key[32], uint8_t rk[15][16]) {
     for (int i = 8; i < 60; ++i) {
         uint32_t tmp = w[i - 1];
         if (i % 8 == 0) {
-            tmp = ((static_cast<uint32_t>(SBOX[(tmp >> 16) & 0xFF]) << 24) |
-                   (static_cast<uint32_t>(SBOX[(tmp >> 8) & 0xFF]) << 16) |
-                   (static_cast<uint32_t>(SBOX[tmp & 0xFF]) << 8) |
-                   static_cast<uint32_t>(SBOX[(tmp >> 24) & 0xFF])) ^
+            tmp = ((static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>((tmp >> 16) & 0xFF))) << 24) |
+                   (static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>((tmp >> 8) & 0xFF))) << 16) |
+                   (static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>(tmp & 0xFF))) << 8) |
+                   static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>((tmp >> 24) & 0xFF)))) ^
                   (static_cast<uint32_t>(RCON[(i / 8) - 1]) << 24);
         } else if (i % 8 == 4) {
-            tmp = (static_cast<uint32_t>(SBOX[(tmp >> 24) & 0xFF]) << 24) |
-                  (static_cast<uint32_t>(SBOX[(tmp >> 16) & 0xFF]) << 16) |
-                  (static_cast<uint32_t>(SBOX[(tmp >> 8) & 0xFF]) << 8) |
-                  static_cast<uint32_t>(SBOX[tmp & 0xFF]);
+            tmp = (static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>((tmp >> 24) & 0xFF))) << 24) |
+                  (static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>((tmp >> 16) & 0xFF))) << 16) |
+                  (static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>((tmp >> 8) & 0xFF))) << 8) |
+                  static_cast<uint32_t>(sbox_ct(static_cast<uint8_t>(tmp & 0xFF)));
         }
         w[i] = w[i - 8] ^ tmp;
     }
     for (int r = 0; r < 15; ++r) {
         for (int c = 0; c < 4; ++c) store_be32(rk[r] + c * 4, w[r * 4 + c]);
     }
+    secure_zero(w, sizeof(w));
 }
 
 void aes256_encrypt_portable(const uint8_t rk[15][16], const uint8_t in[16], uint8_t out[16]) {
     uint8_t s[16];
     for (int i = 0; i < 16; ++i) s[i] = in[i] ^ rk[0][i];
     for (int r = 1; r <= 14; ++r) {
-        for (int i = 0; i < 16; ++i) s[i] = SBOX[s[i]];
+        for (int i = 0; i < 16; ++i) s[i] = sbox_ct(s[i]);
         uint8_t t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
         t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
         t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
@@ -308,15 +380,16 @@ void aes256_encrypt_portable(const uint8_t rk[15][16], const uint8_t in[16], uin
             for (int c = 0; c < 4; ++c) {
                 uint8_t a = s[c * 4], b = s[c * 4 + 1], c0 = s[c * 4 + 2], d = s[c * 4 + 3];
                 uint8_t xr = a ^ b ^ c0 ^ d;
-                s[c * 4] ^= xr ^ xtime(a ^ b);
-                s[c * 4 + 1] ^= xr ^ xtime(b ^ c0);
-                s[c * 4 + 2] ^= xr ^ xtime(c0 ^ d);
-                s[c * 4 + 3] ^= xr ^ xtime(d ^ a);
+                s[c * 4] ^= xr ^ xtime_ct(a ^ b);
+                s[c * 4 + 1] ^= xr ^ xtime_ct(b ^ c0);
+                s[c * 4 + 2] ^= xr ^ xtime_ct(c0 ^ d);
+                s[c * 4 + 3] ^= xr ^ xtime_ct(d ^ a);
             }
         }
         for (int i = 0; i < 16; ++i) s[i] ^= rk[r][i];
     }
     std::memcpy(out, s, 16);
+    secure_zero(s, sizeof(s));
 }
 
 void ghash_mul_portable(uint8_t x[16], const uint8_t h[16]) {
@@ -324,33 +397,41 @@ void ghash_mul_portable(uint8_t x[16], const uint8_t h[16]) {
     uint8_t v[16];
     std::memcpy(v, h, 16);
     for (int i = 0; i < 128; ++i) {
-        if ((x[i >> 3] >> (7 - (i & 7))) & 1) {
-            for (int j = 0; j < 16; ++j) z[j] ^= v[j];
+        uint8_t bit = static_cast<uint8_t>((x[i >> 3] >> (7 - (i & 7))) & 1u);
+        uint8_t mask = static_cast<uint8_t>(0u - bit);
+        for (int j = 0; j < 16; ++j) {
+            z[j] ^= static_cast<uint8_t>(v[j] & mask);
         }
-        uint8_t lsb = v[15] & 1;
+        uint8_t lsb_mask = static_cast<uint8_t>(0u - (v[15] & 1u));
         for (int j = 15; j > 0; --j) {
-            v[j] = static_cast<uint8_t>((v[j] >> 1) | ((v[j - 1] & 1) << 7));
+            v[j] = static_cast<uint8_t>((v[j] >> 1) | ((v[j - 1] & 1u) << 7));
         }
         v[0] >>= 1;
-        if (lsb) v[0] ^= 0xE1;
+        v[0] ^= static_cast<uint8_t>(0xE1u & lsb_mask);
     }
     std::memcpy(x, z, 16);
+    secure_zero(z, sizeof(z));
+    secure_zero(v, sizeof(v));
 }
 
 void detect_cpu_features(bool& aesni, bool& pclmul) {
+    static const std::pair<bool, bool> cached = []() -> std::pair<bool, bool> {
 #if defined(_M_X64) || defined(__x86_64__)
-    int info[4]{};
+        int info[4]{};
 #if defined(_WIN32)
-    __cpuid(info, 1);
+        __cpuid(info, 1);
 #else
-    __cpuid(1, info[0], info[1], info[2], info[3]);
+        __cpuid(1, info[0], info[1], info[2], info[3]);
 #endif
-    pclmul = (info[2] & (1 << 1)) != 0;
-    aesni = (info[2] & (1 << 25)) != 0;
+        bool has_pclmul_bit = (info[2] & (1 << 1)) != 0;
+        bool has_aesni_bit = (info[2] & (1 << 25)) != 0;
+        return {has_aesni_bit, has_pclmul_bit};
 #else
-    aesni = false;
-    pclmul = false;
+        return {false, false};
 #endif
+    }();
+    aesni = cached.first;
+    pclmul = cached.second;
 }
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -429,18 +510,54 @@ PaddingProfile parse_padding_profile(const std::string& s) {
 
 void csprng_bytes(uint8_t* out, size_t len) {
     if (len == 0) return;
-#if defined(_WIN32)
-    BCryptGenRandom(nullptr, out, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-#else
-    int fd = ::open("/dev/urandom", O_RDONLY);
-    size_t off = 0;
-    while (off < len && fd >= 0) {
-        ssize_t n = ::read(fd, out + off, len - off);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        off += static_cast<size_t>(n);
+    if (!out) {
+        throw std::invalid_argument("csprng_bytes: null output buffer");
     }
-    if (fd >= 0) ::close(fd);
+#if defined(_WIN32)
+    size_t off = 0;
+    while (off < len) {
+        size_t chunk = std::min<size_t>(len - off, 0x7FFFFFFFu);
+        NTSTATUS st = BCryptGenRandom(
+            nullptr, out + off, static_cast<ULONG>(chunk), BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        if (!BCRYPT_SUCCESS(st)) {
+            secure_zero(out, len);
+            throw std::runtime_error("BCryptGenRandom failed");
+        }
+        off += chunk;
+    }
+#else
+    size_t off = 0;
+#if defined(WFP_HAS_GETRANDOM)
+    while (off < len) {
+        ssize_t n = ::getrandom(out + off, len - off, 0);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == ENOSYS) break;
+        secure_zero(out, len);
+        throw std::runtime_error("getrandom failed");
+    }
+    if (off == len) return;
+#endif
+    int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        secure_zero(out, len);
+        throw std::runtime_error("Failed to open /dev/urandom");
+    }
+    while (off < len) {
+        ssize_t n = ::read(fd, out + off, len - off);
+        if (n > 0) {
+            off += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        ::close(fd);
+        secure_zero(out, len);
+        throw std::runtime_error("Failed to read sufficient entropy from /dev/urandom");
+    }
+    ::close(fd);
 #endif
 }
 
@@ -500,7 +617,8 @@ Bytes32 hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* data, siz
     if (key_len > 64) {
         Bytes32 kh = sha256(key, key_len);
         std::memcpy(k_pad, kh.data(), 32);
-    } else {
+        secure_zero(kh.data(), kh.size());
+    } else if (key_len > 0) {
         std::memcpy(k_pad, key, key_len);
     }
     uint8_t ipad[64], opad[64];
@@ -510,13 +628,14 @@ Bytes32 hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* data, siz
     }
     Sha256Ctx inner;
     inner.update(ipad, 64);
-    inner.update(data, data_len);
+    if (data_len > 0) inner.update(data, data_len);
     Bytes32 ih = inner.finalize();
 
     Sha256Ctx outer;
     outer.update(opad, 64);
     outer.update(ih.data(), 32);
     Bytes32 res = outer.finalize();
+    secure_zero(ih.data(), ih.size());
     secure_zero(k_pad, sizeof(k_pad));
     secure_zero(ipad, sizeof(ipad));
     secure_zero(opad, sizeof(opad));
@@ -538,7 +657,7 @@ void hkdf_expand(const uint8_t* prk, size_t prk_len, const uint8_t* info, size_t
     std::vector<uint8_t> buf(32 + info_len + 1);
     size_t off = 0;
     for (size_t i = 1; i <= n; ++i) {
-        std::memcpy(buf.data(), prev.data(), prev_len);
+        if (prev_len > 0) std::memcpy(buf.data(), prev.data(), prev_len);
         if (info_len > 0) {
             std::memcpy(buf.data() + prev_len, info, info_len);
         }
@@ -555,7 +674,23 @@ void hkdf_expand(const uint8_t* prk, size_t prk_len, const uint8_t* info, size_t
 
 Bytes32 blake2s_256(const uint8_t* data, size_t len) {
     Blake2sCtx ctx;
-    ctx.update(data, len);
+    if (len > 0) ctx.update(data, len);
+    return ctx.finalize();
+}
+
+Bytes32 blake2s_256_keyed(const uint8_t* key, size_t key_len, const uint8_t* data, size_t len) {
+    if (!key || key_len == 0) {
+        return blake2s_256(data, len);
+    }
+    if (key_len > 32) {
+        Bytes32 hashed = blake2s_256(key, key_len);
+        Blake2sCtx ctx(hashed.data(), 32);
+        secure_zero(hashed.data(), hashed.size());
+        if (len > 0) ctx.update(data, len);
+        return ctx.finalize();
+    }
+    Blake2sCtx ctx(key, key_len);
+    if (len > 0) ctx.update(data, len);
     return ctx.finalize();
 }
 
@@ -592,9 +727,13 @@ std::string redact_lc(const Bytes16& lc) {
 }
 
 // ---------- Aes256Schedule ----------
-Aes256Schedule::Aes256Schedule(const uint8_t key[32]) {
+Aes256Schedule::Aes256Schedule(const uint8_t key[32], bool force_portable) {
     bool pclmul = false;
-    detect_cpu_features(has_aesni, pclmul);
+    if (force_portable) {
+        has_aesni = false;
+    } else {
+        detect_cpu_features(has_aesni, pclmul);
+    }
 #if defined(_M_X64) || defined(__x86_64__)
     if (has_aesni) {
         __m128i k0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key));
@@ -627,6 +766,24 @@ Aes256Schedule::~Aes256Schedule() {
     secure_zero(round_keys, sizeof(round_keys));
 }
 
+Aes256Schedule::Aes256Schedule(Aes256Schedule&& other) noexcept
+    : has_aesni(other.has_aesni) {
+    std::memcpy(round_keys, other.round_keys, sizeof(round_keys));
+    secure_zero(other.round_keys, sizeof(other.round_keys));
+    other.has_aesni = false;
+}
+
+Aes256Schedule& Aes256Schedule::operator=(Aes256Schedule&& other) noexcept {
+    if (this != &other) {
+        secure_zero(round_keys, sizeof(round_keys));
+        std::memcpy(round_keys, other.round_keys, sizeof(round_keys));
+        has_aesni = other.has_aesni;
+        secure_zero(other.round_keys, sizeof(other.round_keys));
+        other.has_aesni = false;
+    }
+    return *this;
+}
+
 void Aes256Schedule::encrypt_block(const uint8_t in[16], uint8_t out[16]) const {
 #if defined(_M_X64) || defined(__x86_64__)
     if (has_aesni) {
@@ -639,11 +796,113 @@ void Aes256Schedule::encrypt_block(const uint8_t in[16], uint8_t out[16]) const 
     aes256_encrypt_portable(round_keys, in, out);
 }
 
+namespace {
+
+#if defined(_M_X64) || defined(__x86_64__)
+void aes256_ctr_aesni(const Aes256Schedule& aes, const uint8_t nonce[12], uint32_t ctr, uint8_t* buf, size_t len) {
+    uint8_t base_bytes[16]{};
+    std::memcpy(base_bytes, nonce, 12);
+    const __m128i nonce_base = _mm_loadu_si128(reinterpret_cast<const __m128i*>(base_bytes));
+    const __m128i swap_top32 = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    const __m128i inc1 = _mm_set_epi32(1, 0, 0, 0);
+    const __m128i inc2 = _mm_set_epi32(2, 0, 0, 0);
+    const __m128i inc3 = _mm_set_epi32(3, 0, 0, 0);
+    const __m128i inc4 = _mm_set_epi32(4, 0, 0, 0);
+    __m128i ctr_vec = _mm_set_epi32(static_cast<int>(ctr), 0, 0, 0);
+
+    __m128i rk[15];
+    for (int r = 0; r < 15; ++r) {
+        rk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(aes.round_keys[r]));
+    }
+
+    size_t off = 0;
+    while (off + 64 <= len) {
+        __m128i c0 = _mm_shuffle_epi8(_mm_or_si128(nonce_base, ctr_vec), swap_top32);
+        __m128i c1 = _mm_shuffle_epi8(_mm_or_si128(nonce_base, _mm_add_epi32(ctr_vec, inc1)), swap_top32);
+        __m128i c2 = _mm_shuffle_epi8(_mm_or_si128(nonce_base, _mm_add_epi32(ctr_vec, inc2)), swap_top32);
+        __m128i c3 = _mm_shuffle_epi8(_mm_or_si128(nonce_base, _mm_add_epi32(ctr_vec, inc3)), swap_top32);
+        ctr_vec = _mm_add_epi32(ctr_vec, inc4);
+        ctr += 4;
+
+        __m128i s0 = _mm_xor_si128(c0, rk[0]);
+        __m128i s1 = _mm_xor_si128(c1, rk[0]);
+        __m128i s2 = _mm_xor_si128(c2, rk[0]);
+        __m128i s3 = _mm_xor_si128(c3, rk[0]);
+
+        for (int r = 1; r < 14; ++r) {
+            s0 = _mm_aesenc_si128(s0, rk[r]);
+            s1 = _mm_aesenc_si128(s1, rk[r]);
+            s2 = _mm_aesenc_si128(s2, rk[r]);
+            s3 = _mm_aesenc_si128(s3, rk[r]);
+        }
+        s0 = _mm_aesenclast_si128(s0, rk[14]);
+        s1 = _mm_aesenclast_si128(s1, rk[14]);
+        s2 = _mm_aesenclast_si128(s2, rk[14]);
+        s3 = _mm_aesenclast_si128(s3, rk[14]);
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off),
+                         _mm_xor_si128(s0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off))));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off + 16),
+                         _mm_xor_si128(s1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off + 16))));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off + 32),
+                         _mm_xor_si128(s2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off + 32))));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off + 48),
+                         _mm_xor_si128(s3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off + 48))));
+        off += 64;
+    }
+
+    while (off < len) {
+        store_be32(base_bytes + 12, ctr++);
+        uint8_t ks[16];
+        __m128i b = aes256_enc_aesni(aes.round_keys, _mm_loadu_si128(reinterpret_cast<const __m128i*>(base_bytes)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(ks), b);
+        size_t take = std::min<size_t>(16, len - off);
+        for (size_t i = 0; i < take; ++i) buf[off + i] ^= ks[i];
+        secure_zero(ks, sizeof(ks));
+        off += take;
+    }
+    secure_zero(base_bytes, sizeof(base_bytes));
+}
+#endif
+
+void aes256_ctr_portable(const Aes256Schedule& aes, const uint8_t nonce[12], uint32_t ctr, uint8_t* buf, size_t len) {
+    uint8_t j0[16]{};
+    std::memcpy(j0, nonce, 12);
+    size_t off = 0;
+    while (off < len) {
+        store_be32(j0 + 12, ctr++);
+        uint8_t ks[16];
+        aes.encrypt_block(j0, ks);
+        size_t take = std::min<size_t>(16, len - off);
+        for (size_t i = 0; i < take; ++i) buf[off + i] ^= ks[i];
+        secure_zero(ks, sizeof(ks));
+        off += take;
+    }
+    secure_zero(j0, sizeof(j0));
+}
+
+} // namespace
+
+void Aes256Schedule::ctr_xor(const uint8_t nonce[12], uint32_t initial_ctr, uint8_t* buf, size_t len) const {
+    if (len == 0) return;
+#if defined(_M_X64) || defined(__x86_64__)
+    if (has_aesni) {
+        aes256_ctr_aesni(*this, nonce, initial_ctr, buf, len);
+        return;
+    }
+#endif
+    aes256_ctr_portable(*this, nonce, initial_ctr, buf, len);
+}
+
 // ---------- Aes256GcmKey ----------
-Aes256GcmKey::Aes256GcmKey(const uint8_t key[32]) : aes(key) {
-    bool aesni = false;
-    detect_cpu_features(aesni, has_pclmul);
-    has_pclmul = has_pclmul && aesni;
+Aes256GcmKey::Aes256GcmKey(const uint8_t key[32], bool force_portable) : aes(key, force_portable) {
+    if (force_portable) {
+        has_pclmul = false;
+    } else {
+        bool aesni = false;
+        detect_cpu_features(aesni, has_pclmul);
+        has_pclmul = has_pclmul && aesni;
+    }
     uint8_t zero[16]{};
     aes.encrypt_block(zero, h_be);
 #if defined(_M_X64) || defined(__x86_64__)
@@ -657,6 +916,30 @@ Aes256GcmKey::Aes256GcmKey(const uint8_t key[32]) : aes(key) {
 Aes256GcmKey::~Aes256GcmKey() {
     secure_zero(h_be, sizeof(h_be));
     secure_zero(h_rev, sizeof(h_rev));
+}
+
+Aes256GcmKey::Aes256GcmKey(Aes256GcmKey&& other) noexcept
+    : aes(std::move(other.aes)), has_pclmul(other.has_pclmul) {
+    std::memcpy(h_be, other.h_be, sizeof(h_be));
+    std::memcpy(h_rev, other.h_rev, sizeof(h_rev));
+    secure_zero(other.h_be, sizeof(other.h_be));
+    secure_zero(other.h_rev, sizeof(other.h_rev));
+    other.has_pclmul = false;
+}
+
+Aes256GcmKey& Aes256GcmKey::operator=(Aes256GcmKey&& other) noexcept {
+    if (this != &other) {
+        secure_zero(h_be, sizeof(h_be));
+        secure_zero(h_rev, sizeof(h_rev));
+        aes = std::move(other.aes);
+        std::memcpy(h_be, other.h_be, sizeof(h_be));
+        std::memcpy(h_rev, other.h_rev, sizeof(h_rev));
+        has_pclmul = other.has_pclmul;
+        secure_zero(other.h_be, sizeof(other.h_be));
+        secure_zero(other.h_rev, sizeof(other.h_rev));
+        other.has_pclmul = false;
+    }
+    return *this;
 }
 
 namespace {
@@ -688,6 +971,7 @@ void ghash_portable(const uint8_t h_be[16], const uint8_t* aad, size_t aad_len, 
     for (int i = 0; i < 16; ++i) y[i] ^= len_blk[i];
     ghash_mul_portable(y, h_be);
     std::memcpy(out, y, 16);
+    secure_zero(y, sizeof(y));
 }
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -711,84 +995,11 @@ __m128i ghash_pclmul(const __m128i h_rev, const uint8_t* aad, size_t aad_len, co
     feed(ct, ct_len);
     uint64_t aad_bits = static_cast<uint64_t>(aad_len) * 8;
     uint64_t ct_bits = static_cast<uint64_t>(ct_len) * 8;
-    // In reversed-byte GHASH domain, aad_bits goes into high 64 bits and ct_bits into low 64 bits (host LE)
     __m128i len_blk = _mm_set_epi64x(static_cast<long long>(aad_bits), static_cast<long long>(ct_bits));
     acc = gf_mul_pclmul(_mm_xor_si128(acc, len_blk), h_rev);
     return ghash_bswap(acc);
 }
-
-void gcm_ctr_aesni(const Aes256Schedule& aes, const uint8_t nonce[12], uint8_t* buf, size_t len) {
-    uint8_t j0[16]{};
-    std::memcpy(j0, nonce, 12);
-    uint32_t ctr = 2;
-
-    size_t off = 0;
-    __m128i rk[15];
-    for (int r = 0; r < 15; ++r) {
-        rk[r] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(aes.round_keys[r]));
-    }
-
-    while (off + 64 <= len) {
-        uint8_t c0b[16], c1b[16], c2b[16], c3b[16];
-        std::memcpy(c0b, j0, 12); store_be32(c0b + 12, ctr);
-        std::memcpy(c1b, j0, 12); store_be32(c1b + 12, ctr + 1);
-        std::memcpy(c2b, j0, 12); store_be32(c2b + 12, ctr + 2);
-        std::memcpy(c3b, j0, 12); store_be32(c3b + 12, ctr + 3);
-        ctr += 4;
-
-        __m128i s0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c0b)), rk[0]);
-        __m128i s1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c1b)), rk[0]);
-        __m128i s2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c2b)), rk[0]);
-        __m128i s3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c3b)), rk[0]);
-
-        for (int r = 1; r < 14; ++r) {
-            s0 = _mm_aesenc_si128(s0, rk[r]);
-            s1 = _mm_aesenc_si128(s1, rk[r]);
-            s2 = _mm_aesenc_si128(s2, rk[r]);
-            s3 = _mm_aesenc_si128(s3, rk[r]);
-        }
-        s0 = _mm_aesenclast_si128(s0, rk[14]);
-        s1 = _mm_aesenclast_si128(s1, rk[14]);
-        s2 = _mm_aesenclast_si128(s2, rk[14]);
-        s3 = _mm_aesenclast_si128(s3, rk[14]);
-
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off),
-                         _mm_xor_si128(s0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off))));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off + 16),
-                         _mm_xor_si128(s1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off + 16))));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off + 32),
-                         _mm_xor_si128(s2, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off + 32))));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(buf + off + 48),
-                         _mm_xor_si128(s3, _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + off + 48))));
-        off += 64;
-    }
-
-    while (off < len) {
-        store_be32(j0 + 12, ctr++);
-        uint8_t ks[16];
-        __m128i b = aes256_enc_aesni(aes.round_keys, _mm_loadu_si128(reinterpret_cast<const __m128i*>(j0)));
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(ks), b);
-        size_t take = std::min<size_t>(16, len - off);
-        for (size_t i = 0; i < take; ++i) buf[off + i] ^= ks[i];
-        off += take;
-    }
-}
 #endif
-
-void gcm_ctr_portable(const Aes256Schedule& aes, const uint8_t nonce[12], uint8_t* buf, size_t len) {
-    uint8_t j0[16]{};
-    std::memcpy(j0, nonce, 12);
-    uint32_t ctr = 2;
-    size_t off = 0;
-    while (off < len) {
-        store_be32(j0 + 12, ctr++);
-        uint8_t ks[16];
-        aes.encrypt_block(j0, ks);
-        size_t take = std::min<size_t>(16, len - off);
-        for (size_t i = 0; i < take; ++i) buf[off + i] ^= ks[i];
-        off += take;
-    }
-}
 
 } // namespace
 
@@ -804,18 +1015,23 @@ void Aes256GcmKey::seal_detached(const uint8_t nonce[12],
 
 #if defined(_M_X64) || defined(__x86_64__)
     if (has_pclmul && aes.has_aesni) {
-        gcm_ctr_aesni(aes, nonce, buf, len);
+        aes256_ctr_aesni(aes, nonce, 2, buf, len);
         __m128i hr = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h_rev));
         __m128i s = ghash_pclmul(hr, aad, aad_len, buf, len);
         __m128i t = _mm_xor_si128(s, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ej0)));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out_tag), t);
+        secure_zero(ej0, sizeof(ej0));
+        secure_zero(j0, sizeof(j0));
         return;
     }
 #endif
-    gcm_ctr_portable(aes, nonce, buf, len);
+    aes256_ctr_portable(aes, nonce, 2, buf, len);
     uint8_t s[16]{};
     ghash_portable(h_be, aad, aad_len, buf, len, s);
     for (int i = 0; i < 16; ++i) out_tag[i] = s[i] ^ ej0[i];
+    secure_zero(s, sizeof(s));
+    secure_zero(ej0, sizeof(ej0));
+    secure_zero(j0, sizeof(j0));
 }
 
 bool Aes256GcmKey::open_detached(const uint8_t nonce[12],
@@ -835,24 +1051,29 @@ bool Aes256GcmKey::open_detached(const uint8_t nonce[12],
         __m128i s = ghash_pclmul(hr, aad, aad_len, buf, len);
         __m128i t = _mm_xor_si128(s, _mm_loadu_si128(reinterpret_cast<const __m128i*>(ej0)));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(expected_tag), t);
-        if (!ct_equal(expected_tag, tag, 16)) {
-            return false;
-        }
-        gcm_ctr_aesni(aes, nonce, buf, len);
+        bool ok = ct_equal(expected_tag, tag, 16);
+        secure_zero(expected_tag, sizeof(expected_tag));
+        secure_zero(ej0, sizeof(ej0));
+        secure_zero(j0, sizeof(j0));
+        if (!ok) return false;
+        aes256_ctr_aesni(aes, nonce, 2, buf, len);
         return true;
     }
 #endif
     uint8_t s[16]{};
     ghash_portable(h_be, aad, aad_len, buf, len, s);
     for (int i = 0; i < 16; ++i) expected_tag[i] = s[i] ^ ej0[i];
-    if (!ct_equal(expected_tag, tag, 16)) {
-        return false;
-    }
-    gcm_ctr_portable(aes, nonce, buf, len);
+    bool ok = ct_equal(expected_tag, tag, 16);
+    secure_zero(s, sizeof(s));
+    secure_zero(expected_tag, sizeof(expected_tag));
+    secure_zero(ej0, sizeof(ej0));
+    secure_zero(j0, sizeof(j0));
+    if (!ok) return false;
+    aes256_ctr_portable(aes, nonce, 2, buf, len);
     return true;
 }
 
-// ---------- Derived Array & Key-Free Client Masking + Server Key Combination ----------
+// ---------- Derived Array, Ticket & Standard Cryptographic Framing Primitives ----------
 
 namespace {
 
@@ -862,14 +1083,27 @@ std::array<uint8_t, 16> compute_deriv_auth_tag(const ServiceKey& service_key,
                                                uint64_t client_id) {
     uint8_t msg[15 + 24]{};
     std::memcpy(msg, "WFP2/deriv-auth", 15);
-    for (int b = 0; b < 8; ++b) {
-        msg[15 + b] = static_cast<uint8_t>((lane0 >> (b * 8)) & 0xFF);
-        msg[23 + b] = static_cast<uint8_t>((lane1 >> (b * 8)) & 0xFF);
-        msg[31 + b] = static_cast<uint8_t>((client_id >> (b * 8)) & 0xFF);
-    }
+    store_le64(msg + 15, lane0);
+    store_le64(msg + 23, lane1);
+    store_le64(msg + 31, client_id);
     Bytes32 mac = hmac_sha256(service_key.bytes.data(), 32, msg, sizeof(msg));
     std::array<uint8_t, 16> out{};
     std::memcpy(out.data(), mac.data(), 16);
+    secure_zero(mac.data(), mac.size());
+    secure_zero(msg, sizeof(msg));
+    return out;
+}
+
+Bytes8 compute_lc_ticket_tag(const ServiceKey& service_key, const uint8_t nonce8[8], uint64_t client_id) {
+    uint8_t msg[14 + 8 + 8]{};
+    std::memcpy(msg, "WFP2/lc-ticket", 14);
+    std::memcpy(msg + 14, nonce8, 8);
+    store_le64(msg + 22, client_id);
+    Bytes32 mac = hmac_sha256(service_key.bytes.data(), 32, msg, sizeof(msg));
+    Bytes8 out{};
+    std::memcpy(out.data(), mac.data(), 8);
+    secure_zero(mac.data(), mac.size());
+    secure_zero(msg, sizeof(msg));
     return out;
 }
 
@@ -880,130 +1114,303 @@ DerivArray issue_deriv_array(const ServiceKey& service_key, uint64_t client_id) 
     d[0] = csprng_u64();
     d[1] = csprng_u64();
     auto auth = compute_deriv_auth_tag(service_key, d[0], d[1], client_id);
-    uint64_t l2 = 0, l3 = 0;
-    for (int b = 0; b < 8; ++b) {
-        l2 |= static_cast<uint64_t>(auth[b]) << (b * 8);
-        l3 |= static_cast<uint64_t>(auth[8 + b]) << (b * 8);
-    }
-    d[2] = l2;
-    d[3] = l3;
+    d[2] = load_le64(auth.data());
+    d[3] = load_le64(auth.data() + 8);
+    secure_zero(auth.data(), auth.size());
     return d;
 }
 
 bool verify_deriv_array(const DerivArray& deriv, uint64_t client_id, const ServiceKey& service_key) {
     auto expected = compute_deriv_auth_tag(service_key, deriv[0], deriv[1], client_id);
     uint8_t actual[16]{};
-    for (int b = 0; b < 8; ++b) {
-        actual[b] = static_cast<uint8_t>((deriv[2] >> (b * 8)) & 0xFF);
-        actual[8 + b] = static_cast<uint8_t>((deriv[3] >> (b * 8)) & 0xFF);
-    }
-    return ct_equal(actual, expected.data(), 16);
+    store_le64(actual, deriv[2]);
+    store_le64(actual + 8, deriv[3]);
+    bool ok = ct_equal(actual, expected.data(), 16);
+    secure_zero(expected.data(), expected.size());
+    secure_zero(actual, sizeof(actual));
+    return ok;
+}
+
+Bytes16 issue_lc_ticket(const ServiceKey& service_key, uint64_t client_id) {
+    Bytes16 lc{};
+    csprng_bytes(lc.data(), 8);
+    Bytes8 tag = compute_lc_ticket_tag(service_key, lc.data(), client_id);
+    std::memcpy(lc.data() + 8, tag.data(), 8);
+    return lc;
+}
+
+bool verify_lc_ticket(const Bytes16& lc, uint64_t client_id, const ServiceKey& service_key) {
+    Bytes8 expected = compute_lc_ticket_tag(service_key, lc.data(), client_id);
+    bool ok = ct_equal(lc.data() + 8, expected.data(), 8);
+    secure_zero(expected.data(), expected.size());
+    return ok;
 }
 
 void client_deriv_keystream(const DerivArray& deriv, const Bytes16& lc_or_salt, uint64_t ctr, uint8_t* buf, size_t len) {
-    uint64_t l0 = 0, l1 = 0;
-    for (int b = 0; b < 8; ++b) {
-        l0 |= static_cast<uint64_t>(lc_or_salt[b]) << (b * 8);
-        l1 |= static_cast<uint64_t>(lc_or_salt[8 + b]) << (b * 8);
-    }
-    uint64_t s0 = deriv[0] ^ l0 ^ 0x9e3779b97f4a7c15ULL;
-    uint64_t s1 = deriv[1] ^ l1 ^ 0xbf58476d1ce4e5b9ULL;
-    uint64_t s2 = deriv[2] ^ (ctr * 0x9e3779b97f4a7c15ULL) ^ 0x94d049bb133111ebULL;
-    uint64_t s3 = deriv[3] ^ rotl64(ctr + 1, 29) ^ 0xd6e8feb86659fd93ULL;
+    if (len == 0) return;
+    // Standard AES-256-CTR derived via Keyed-BLAKE2s-256(deriv) (replaces custom ARX stream)
+    uint8_t dbytes[32];
+    deriv_to_bytes(deriv, dbytes);
+    static constexpr uint8_t kCtrCtx[] = "WFP2/c-ctr-key";
+    Bytes32 aes_key = blake2s_256_keyed(dbytes, 32, kCtrCtx, sizeof(kCtrCtx) - 1);
+    secure_zero(dbytes, sizeof(dbytes));
 
-    auto step = [&]() {
-        s0 += s1; s1 = rotl64(s1, 13) ^ s0;
-        s2 += s3; s3 = rotl64(s3, 16) ^ s2;
-        s0 = rotl64(s0, 32);
-        s0 += s3; s3 = rotl64(s3, 21) ^ s0;
-        s2 += s1; s1 = rotl64(s1, 17) ^ s2;
-        s2 = rotl64(s2, 32);
-    };
-    // Full 64-bit avalanche before emitting keystream bytes
-    for (int r = 0; r < 4; ++r) step();
+    uint8_t nonce12[12]{};
+    for (int i = 0; i < 4; ++i) {
+        nonce12[i] = lc_or_salt[i] ^ lc_or_salt[8 + i];
+    }
+    uint64_t low64 = load_le64(lc_or_salt.data() + 4) ^ ctr;
+    store_le64(nonce12 + 4, low64);
 
-    size_t off = 0;
-    while (off + 16 <= len) {
-        step();
-        uint64_t w0 = s0 ^ s2;
-        uint64_t w1 = s1 ^ s3;
-        uint64_t d0 = 0, d1 = 0;
-        std::memcpy(&d0, buf + off, 8);
-        std::memcpy(&d1, buf + off + 8, 8);
-        d0 ^= w0;
-        d1 ^= w1;
-        std::memcpy(buf + off, &d0, 8);
-        std::memcpy(buf + off + 8, &d1, 8);
-        off += 16;
-    }
-    while (off + 8 <= len) {
-        step();
-        uint64_t w = s0 ^ s2;
-        uint64_t d = 0;
-        std::memcpy(&d, buf + off, 8);
-        d ^= w;
-        std::memcpy(buf + off, &d, 8);
-        off += 8;
-    }
-    if (off < len) {
-        step();
-        uint64_t w = s0 ^ s2;
-        for (size_t b = 0; b < len - off; ++b) {
-            buf[off + b] ^= static_cast<uint8_t>((w >> (b * 8)) & 0xFF);
-        }
-    }
+    Aes256Schedule sched(aes_key.data());
+    secure_zero(aes_key.data(), aes_key.size());
+    sched.ctr_xor(nonce12, 0, buf, len);
+    secure_zero(nonce12, sizeof(nonce12));
 }
 
 void client_deriv_tag_and_mask(const DerivArray& deriv, uint64_t ctr, Bytes4& out_ctag, uint16_t& out_lmask) {
-    uint64_t s0 = deriv[0] ^ (ctr * 0x9e3779b97f4a7c15ULL) ^ 0x517cc1b727220a95ULL;
-    uint64_t s1 = deriv[1] ^ 0xbf58476d1ce4e5b9ULL;
-    uint64_t s2 = deriv[2] ^ rotl64(ctr + 1, 19) ^ 0x2545f4914f6cdd1dULL;
-    uint64_t s3 = deriv[3] ^ rotl64(ctr ^ 0x94d049bb133111ebULL, 37);
-    for (int r = 0; r < 4; ++r) {
-        s0 += s1; s1 = rotl64(s1, 13) ^ s0;
-        s2 += s3; s3 = rotl64(s3, 16) ^ s2;
-        s0 = rotl64(s0, 32);
-        s0 += s3; s3 = rotl64(s3, 21) ^ s0;
-        s2 += s1; s1 = rotl64(s1, 17) ^ s2;
-        s2 = rotl64(s2, 32);
-    }
-    uint64_t mix = s0 ^ s2;
-    for (int i = 0; i < 4; ++i) out_ctag[i] = static_cast<uint8_t>((mix >> (i * 8)) & 0xFF);
-    out_lmask = static_cast<uint16_t>(((s1 ^ s3) >> 16) & 0xFFFF);
+    // Standard AES-256-ECB PRF over BE64(0) || BE64(ctr)
+    uint8_t dbytes[32];
+    deriv_to_bytes(deriv, dbytes);
+    static constexpr uint8_t kHdrCtx[] = "WFP2/c-hdr-key";
+    Bytes32 hdr_key = blake2s_256_keyed(dbytes, 32, kHdrCtx, sizeof(kHdrCtx) - 1);
+    secure_zero(dbytes, sizeof(dbytes));
+
+    Aes256Schedule sched(hdr_key.data());
+    secure_zero(hdr_key.data(), hdr_key.size());
+
+    uint8_t blk[16]{};
+    store_be64(blk + 8, ctr);
+    uint8_t out[16]{};
+    sched.encrypt_block(blk, out);
+    std::memcpy(out_ctag.data(), out, 4);
+    out_lmask = static_cast<uint16_t>(out[4] | (static_cast<uint16_t>(out[5]) << 8));
+    secure_zero(out, sizeof(out));
 }
 
 Bytes4 client_deriv_chk(const DerivArray& deriv, uint64_t ctr, const Bytes4& code) {
-    uint64_t c = load_le32(code.data());
-    uint64_t v = deriv[1] ^ deriv[3] ^ ctr ^ (c << 17) ^ 0x9e3779b97f4a7c15ULL;
-    v = rotl64(v * 0xbf58476d1ce4e5b9ULL, 29) ^ deriv[0];
+    uint8_t dbytes[32];
+    deriv_to_bytes(deriv, dbytes);
+    uint8_t msg[8 + 8 + 4]{};
+    std::memcpy(msg, "WFP2/chk", 8);
+    store_le64(msg + 8, ctr);
+    std::memcpy(msg + 16, code.data(), 4);
+    Bytes32 dig = blake2s_256_keyed(dbytes, 32, msg, sizeof(msg));
+    secure_zero(dbytes, sizeof(dbytes));
     Bytes4 out{};
-    store_le32(out.data(), static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    std::memcpy(out.data(), dig.data(), 4);
+    secure_zero(dig.data(), dig.size());
     return out;
 }
 
 Bytes16 client_deriv_mac(const DerivArray& deriv, const uint8_t* aad, size_t aad_len, const uint8_t* payload, size_t payload_len) {
+    // Standard RFC 7693 Keyed-BLAKE2s-256 with explicit length framing (prevents suffix/boundary ambiguity)
     uint8_t dbytes[32];
     deriv_to_bytes(deriv, dbytes);
-    Blake2sCtx ctx;
-    ctx.update(reinterpret_cast<const uint8_t*>("WFP2/c-mac"), 10);
-    ctx.update(dbytes, 32);
-    ctx.update(aad, aad_len);
-    ctx.update(payload, payload_len);
+    Blake2sCtx ctx(dbytes, 32);
+    secure_zero(dbytes, sizeof(dbytes));
+
+    static constexpr uint8_t kMacCtx[] = "WFP2/c-mac";
+    uint8_t len_b[8];
+    ctx.update(kMacCtx, sizeof(kMacCtx) - 1);
+    store_le64(len_b, static_cast<uint64_t>(aad_len));
+    ctx.update(len_b, 8);
+    if (aad && aad_len > 0) ctx.update(aad, aad_len);
+    store_le64(len_b, static_cast<uint64_t>(payload_len));
+    ctx.update(len_b, 8);
+    if (payload && payload_len > 0) ctx.update(payload, payload_len);
+
     Bytes32 dig = ctx.finalize();
     Bytes16 out{};
     std::memcpy(out.data(), dig.data(), 16);
+    secure_zero(dig.data(), dig.size());
     return out;
 }
 
+// ---------- DirectionalCellKeys (End-to-End AEAD + Per-Direction Ratchet) ----------
+
+void DirectionalCellKeys::fast_ctag_and_mask(uint64_t domain_ctr, Bytes4& out_ctag, uint16_t& out_lmask) const {
+    uint8_t blk[16]{};
+    store_be64(blk + 8, domain_ctr);
+    uint8_t out[16]{};
+    ctag_ecb.encrypt_block(blk, out);
+    std::memcpy(out_ctag.data(), out, 4);
+    out_lmask = static_cast<uint16_t>(out[4] | (static_cast<uint16_t>(out[5]) << 8));
+    secure_zero(out, sizeof(out));
+}
+
+Bytes8 DirectionalCellKeys::compute_af(uint8_t flags_val, uint16_t sid, uint64_t ctr, const uint8_t* body, size_t body_len) const {
+    Bytes32 bhash = (body && body_len > 0) ? blake2s_256(body, body_len) : blake2s_256(nullptr, 0);
+    uint8_t msg[7 + 1 + 4 + 2 + 8 + 32]{};
+    std::memcpy(msg, "WFP2/af", 7);
+    msg[7] = flags_val;
+    std::memcpy(msg + 8, code.data(), 4);
+    msg[12] = static_cast<uint8_t>(sid & 0xFF);
+    msg[13] = static_cast<uint8_t>((sid >> 8) & 0xFF);
+    store_be64(msg + 14, ctr);
+    std::memcpy(msg + 22, bhash.data(), 32);
+    Bytes32 mac = hmac_sha256(af_key.bytes.data(), af_key.bytes.size(), msg, sizeof(msg));
+    Bytes8 out{};
+    std::memcpy(out.data(), mac.data(), 8);
+    secure_zero(mac.data(), mac.size());
+    secure_zero(msg, sizeof(msg));
+    return out;
+}
+
+namespace {
+
+DirectionalCellKeys expand_directional_epoch_keys(const uint8_t prk[32],
+                                                  const Bytes16& lc,
+                                                  const Bytes4& dir_code,
+                                                  bool is_c2s) {
+    DirectionalCellKeys dk;
+    dk.code = dir_code;
+
+    uint8_t info_full[12 + 16 + 4]{};
+    std::memcpy(info_full, is_c2s ? "WFP2/e2e-c2s" : "WFP2/e2e-s2c", 12);
+    std::memcpy(info_full + 12, lc.data(), 16);
+    std::memcpy(info_full + 28, dir_code.data(), 4);
+
+    Bytes32 aead_key{};
+    hkdf_expand(prk, 32, info_full, sizeof(info_full), aead_key.data(), 32);
+    dk.gcm = Aes256GcmKey(aead_key.data());
+
+    uint8_t hdr_info[14 + 4]{};
+    std::memcpy(hdr_info, is_c2s ? "WFP2/hdr-c2s!!" : "WFP2/hdr-s2c!!", 14);
+    std::memcpy(hdr_info + 14, dir_code.data(), 4);
+    Bytes32 hdr_key{};
+    hkdf_expand(prk, 32, hdr_info, sizeof(hdr_info), hdr_key.data(), 32);
+    dk.ctag_ecb = Aes256Schedule(hdr_key.data());
+
+    uint8_t af_info[12 + 16]{};
+    std::memcpy(af_info, is_c2s ? "WFP2/af-c2s!" : "WFP2/af-s2c!", 12);
+    std::memcpy(af_info + 12, lc.data(), 16);
+    hkdf_expand(prk, 32, af_info, sizeof(af_info), dk.af_key.bytes.data(), 32);
+
+    uint8_t rat_info[14 + 16]{};
+    std::memcpy(rat_info, is_c2s ? "WFP2/rat-c2s!!" : "WFP2/rat-s2c!!", 14);
+    std::memcpy(rat_info + 14, lc.data(), 16);
+    hkdf_expand(prk, 32, rat_info, sizeof(rat_info), dk.ratchet_secret.bytes.data(), 32);
+
+    secure_zero(aead_key.data(), aead_key.size());
+    secure_zero(hdr_key.data(), hdr_key.size());
+    return dk;
+}
+
+} // namespace
+
+DirectionalCellKeys derive_directional_keys(const DerivArray& deriv,
+                                            const Bytes16& salt1,
+                                            const Bytes16& salt2,
+                                            const Bytes16& lc,
+                                            const Bytes32& km,
+                                            const Bytes8& client_code,
+                                            bool is_c2s) {
+    uint8_t dbytes[32];
+    deriv_to_bytes(deriv, dbytes);
+
+    uint8_t ikm[64]{};
+    std::memcpy(ikm, dbytes, 32);
+    std::memcpy(ikm + 32, km.data(), 32);
+    secure_zero(dbytes, sizeof(dbytes));
+
+    uint8_t salt_buf[32]{};
+    std::memcpy(salt_buf, salt1.data(), 16);
+    std::memcpy(salt_buf + 16, salt2.data(), 16);
+
+    Bytes32 prk = hkdf_extract(salt_buf, sizeof(salt_buf), ikm, sizeof(ikm));
+    secure_zero(ikm, sizeof(ikm));
+
+    uint8_t cbuf[25]{};
+    std::memcpy(cbuf, client_code.data(), 8);
+    std::memcpy(cbuf + 8, lc.data(), 16);
+    cbuf[24] = is_c2s ? 0x01 : 0x02;
+    Bytes32 cd = blake2s_256(cbuf, sizeof(cbuf));
+    Bytes4 dir_code{};
+    std::memcpy(dir_code.data(), cd.data(), 4);
+
+    DirectionalCellKeys out = expand_directional_epoch_keys(prk.data(), lc, dir_code, is_c2s);
+    secure_zero(prk.data(), prk.size());
+    secure_zero(cbuf, sizeof(cbuf));
+    return out;
+}
+
+DirectionalCellKeys ratchet_directional_keys(const DirectionalCellKeys& prev,
+                                             const Bytes32& new_km,
+                                             uint32_t next_epoch) {
+    uint8_t salt[14 + 4 + 4]{};
+    std::memcpy(salt, "WFP2/rekey-v1!", 14);
+    store_be32(salt + 14, next_epoch);
+    std::memcpy(salt + 18, prev.code.data(), 4);
+
+    uint8_t ikm[64]{};
+    std::memcpy(ikm, prev.ratchet_secret.bytes.data(), 32);
+    std::memcpy(ikm + 32, new_km.data(), 32);
+
+    Bytes32 prk = hkdf_extract(salt, sizeof(salt), ikm, sizeof(ikm));
+    secure_zero(ikm, sizeof(ikm));
+
+    DirectionalCellKeys next;
+    next.code = prev.code;
+
+    Bytes32 aead_key{};
+    hkdf_expand(prk.data(), 32, reinterpret_cast<const uint8_t*>("WFP2/rekey/aead"), 15, aead_key.data(), 32);
+    next.gcm = Aes256GcmKey(aead_key.data());
+
+    Bytes32 hdr_key{};
+    hkdf_expand(prk.data(), 32, reinterpret_cast<const uint8_t*>("WFP2/rekey/hdr!"), 15, hdr_key.data(), 32);
+    next.ctag_ecb = Aes256Schedule(hdr_key.data());
+
+    hkdf_expand(prk.data(), 32, reinterpret_cast<const uint8_t*>("WFP2/rekey/af!!"), 15, next.af_key.bytes.data(), 32);
+    hkdf_expand(prk.data(), 32, reinterpret_cast<const uint8_t*>("WFP2/rekey/next"), 15, next.ratchet_secret.bytes.data(), 32);
+
+    secure_zero(aead_key.data(), aead_key.size());
+    secure_zero(hdr_key.data(), hdr_key.size());
+    secure_zero(prk.data(), prk.size());
+    return next;
+}
+
+// ---------- ServerSessionKeys ----------
+
 ServerSessionKeys::~ServerSessionKeys() {
     secure_zero(af_key.data(), af_key.size());
+    secure_zero(code_c2s.data(), code_c2s.size());
+    secure_zero(code_s2c.data(), code_s2c.size());
+}
+
+ServerSessionKeys::ServerSessionKeys(ServerSessionKeys&& other) noexcept
+    : vk_c2s(std::move(other.vk_c2s)),
+      vk_s2c(std::move(other.vk_s2c)),
+      ctag_ecb_c2s(std::move(other.ctag_ecb_c2s)),
+      ctag_ecb_s2c(std::move(other.ctag_ecb_s2c)),
+      af_key(other.af_key),
+      code_c2s(other.code_c2s),
+      code_s2c(other.code_s2c) {
+    secure_zero(other.af_key.data(), other.af_key.size());
+    secure_zero(other.code_c2s.data(), other.code_c2s.size());
+    secure_zero(other.code_s2c.data(), other.code_s2c.size());
+}
+
+ServerSessionKeys& ServerSessionKeys::operator=(ServerSessionKeys&& other) noexcept {
+    if (this != &other) {
+        secure_zero(af_key.data(), af_key.size());
+        vk_c2s = std::move(other.vk_c2s);
+        vk_s2c = std::move(other.vk_s2c);
+        ctag_ecb_c2s = std::move(other.ctag_ecb_c2s);
+        ctag_ecb_s2c = std::move(other.ctag_ecb_s2c);
+        af_key = other.af_key;
+        code_c2s = other.code_c2s;
+        code_s2c = other.code_s2c;
+        secure_zero(other.af_key.data(), other.af_key.size());
+        secure_zero(other.code_c2s.data(), other.code_c2s.size());
+        secure_zero(other.code_s2c.data(), other.code_s2c.size());
+    }
+    return *this;
 }
 
 void ServerSessionKeys::fast_ctag_and_mask(uint8_t dir, uint64_t ctr, Bytes4& out_ctag, uint16_t& out_lmask) const {
     uint8_t blk[16]{};
-    for (int i = 0; i < 8; ++i) {
-        blk[8 + i] = static_cast<uint8_t>((ctr >> ((7 - i) * 8)) & 0xFF);
-    }
+    store_be64(blk + 8, ctr);
     uint8_t out[16]{};
     if (dir == 1) {
         ctag_ecb_c2s.encrypt_block(blk, out);
@@ -1012,23 +1419,24 @@ void ServerSessionKeys::fast_ctag_and_mask(uint8_t dir, uint64_t ctr, Bytes4& ou
     }
     std::memcpy(out_ctag.data(), out, 4);
     out_lmask = static_cast<uint16_t>(out[4] | (static_cast<uint16_t>(out[5]) << 8));
+    secure_zero(out, sizeof(out));
 }
 
 Bytes8 ServerSessionKeys::compute_af(uint8_t flags_val, const Bytes4& code, uint16_t sid, uint64_t ctr, const uint8_t* body, size_t body_len) const {
-    Bytes32 bhash = blake2s_256(body, body_len);
+    Bytes32 bhash = (body && body_len > 0) ? blake2s_256(body, body_len) : blake2s_256(nullptr, 0);
     uint8_t msg[7 + 1 + 4 + 2 + 8 + 32]{};
     std::memcpy(msg, "WFP1/af", 7);
     msg[7] = flags_val;
     std::memcpy(msg + 8, code.data(), 4);
     msg[12] = static_cast<uint8_t>(sid & 0xFF);
     msg[13] = static_cast<uint8_t>((sid >> 8) & 0xFF);
-    for (int i = 0; i < 8; ++i) {
-        msg[14 + i] = static_cast<uint8_t>((ctr >> ((7 - i) * 8)) & 0xFF);
-    }
+    store_be64(msg + 14, ctr);
     std::memcpy(msg + 22, bhash.data(), 32);
     Bytes32 mac = hmac_sha256(af_key.data(), af_key.size(), msg, sizeof(msg));
     Bytes8 out{};
     std::memcpy(out.data(), mac.data(), 8);
+    secure_zero(mac.data(), mac.size());
+    secure_zero(msg, sizeof(msg));
     return out;
 }
 
@@ -1039,7 +1447,6 @@ ServerSessionKeys combine_session_keys(const DerivArray& deriv,
                                        const Bytes16& lc,
                                        const Bytes8& client_code,
                                        uint32_t epoch) {
-    // Combine DerivArray (4 x 64-bit lanes mixed with ServiceKey) via ARX + HKDF-SHA256
     uint8_t deriv_bytes[32];
     deriv_to_bytes(deriv, deriv_bytes);
 
@@ -1048,6 +1455,7 @@ ServerSessionKeys combine_session_keys(const DerivArray& deriv,
     for (int i = 0; i < 32; ++i) {
         ikm[32 + i] = static_cast<uint8_t>(deriv_bytes[i] ^ service_key.bytes[(i * 7 + 3) & 31]);
     }
+    secure_zero(deriv_bytes, sizeof(deriv_bytes));
 
     uint8_t salt_buf[36]{};
     std::memcpy(salt_buf, salt1.data(), 16);
@@ -1061,7 +1469,6 @@ ServerSessionKeys combine_session_keys(const DerivArray& deriv,
     Bytes32 prk = hkdf_extract(salt_buf, salt_len, ikm, sizeof(ikm));
     secure_zero(ikm, sizeof(ikm));
 
-    // Derive code_c2s / code_s2c
     uint8_t cbuf[8 + 16 + 1]{};
     std::memcpy(cbuf, client_code.data(), 8);
     std::memcpy(cbuf + 8, lc.data(), 16);
@@ -1129,6 +1536,10 @@ size_t compute_pad_len(size_t effective_inner_len, PaddingProfile profile, size_
 
 uint64_t next_keepalive_ms() {
     return csprng_range(20'000, 45'000);
+}
+
+uint8_t aes_sbox_ct_for_test(uint8_t x) {
+    return sbox_ct(x);
 }
 
 } // namespace wfp

@@ -1,6 +1,10 @@
 # WFP (Weave Flow Protocol) 跨语言核心通信库 SDK
 
-WFP 是基于 C++20 构建的高性能低可观测传输协议库。本项目专注提供**纯库级分发包**（不在 `dist/` 中打包任何独立应用程序），暴露稳定统一的 **`extern "C"` 标准 C ABI（`wfp_c.h`）** 与 **C++20 原生头文件**，分设**动态链接库版本（`dist/dynamic/`）**与**全静态库版本（`dist/static/`）**，可直接被 **C、C++、C#、Rust、Go、Java** 等主流语言调用。
+WFP 是基于 C++20 构建的高性能低可观测传输协议库。本项目专注提供**纯库级分发包**，暴露稳定统一的 **`extern "C"` 标准 C ABI（`wfp_c.h`）** 与 **C++20 原生头文件**，分设**动态链接库版本（`dist/dynamic/`）**与**全静态库版本（`dist/static/`）**，可直接被 **C、C++、C#、Rust、Go、Java** 等主流语言调用。
+
+> 📘 **深度调用模板与逐字节包结构解析**：请参阅 [docs/SDK_GUIDE.md](docs/SDK_GUIDE.md)。
+>
+> ⚙️ **内核级 SDK 技术手册**（CPU SIMD/AES-NI 密码流水线、锁层级与并发状态机、OS 系统调用边界与 C ABI 二进制契约）：请参阅 [docs/KERNEL_SDK_MANUAL.md](docs/KERNEL_SDK_MANUAL.md)。
 
 ---
 

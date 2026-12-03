@@ -117,6 +117,7 @@ public:
 
     const std::string& lc_id() const { return lc_id_; }
     uint32_t send_epoch() const;
+    uint32_t recv_epoch() const;
     std::shared_ptr<QosMetrics> metrics() const { return metrics_; }
     void corrupt_af_for_test();
 
@@ -164,14 +165,11 @@ private:
     ExtendStreamFn on_extend_;
     std::shared_ptr<QosMetrics> metrics_;
 
-    // Client-side framing state (zero secret keys)
-    Bytes4 client_code_c2s_{};
-    Bytes4 client_code_s2c_{};
-
-    // Server-side combined keys (ONLY populated on server)
-    std::shared_mutex crypto_mu_;
-    std::unique_ptr<ServerSessionKeys> srv_keys_;
-    std::atomic<uint32_t> send_epoch_{0};
+    // Independent unidirectional AEAD + header PRF + ratchet states (TX owned by writer_loop, RX by reader_loop)
+    DirectionalCellKeys tx_keys_;
+    DirectionalCellKeys rx_keys_;
+    std::atomic<uint32_t> tx_epoch_{0};
+    std::atomic<uint32_t> rx_epoch_{0};
     uint64_t send_ctr_ = 0;
     uint64_t recv_ctr_ = 0;
     uint64_t send_bytes_ = 0;

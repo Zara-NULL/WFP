@@ -224,30 +224,21 @@ WfpSession::WfpSession(std::shared_ptr<ByteChannel> channel,
       metrics_(std::make_shared<QosMetrics>()),
       epoch_started_(std::chrono::steady_clock::now()),
       last_recv_(std::chrono::steady_clock::now()) {
-    // Derive 4-byte stream codes from client_code + lc
-    uint8_t cbuf[25]{};
-    std::memcpy(cbuf, params_.client_code.data(), 8);
-    std::memcpy(cbuf + 8, params_.lc.data(), 16);
-    cbuf[24] = 0x01;
-    Bytes32 cd1 = blake2s_256(cbuf, sizeof(cbuf));
-    cbuf[24] = 0x02;
-    Bytes32 cd2 = blake2s_256(cbuf, sizeof(cbuf));
-    std::memcpy(client_code_c2s_.data(), cd1.data(), 4);
-    std::memcpy(client_code_s2c_.data(), cd2.data(), 4);
+    if (!params_.is_client && !params_.service_key) {
+        throw std::runtime_error("Server WfpSession requires ServiceKey");
+    }
 
-    // Server-side only: combine DerivArray + ServiceKey into ServerSessionKeys
-    if (!params_.is_client) {
-        if (!params_.service_key) {
-            throw std::runtime_error("Server WfpSession requires ServiceKey");
-        }
-        srv_keys_ = std::make_unique<ServerSessionKeys>(combine_session_keys(
-            params_.deriv_array,
-            *params_.service_key,
-            params_.salt1,
-            params_.salt2,
-            params_.lc,
-            params_.client_code,
-            0));
+    auto k_c2s = derive_directional_keys(
+        params_.deriv_array, params_.salt1, params_.salt2, params_.lc, params_.km, params_.client_code, true);
+    auto k_s2c = derive_directional_keys(
+        params_.deriv_array, params_.salt1, params_.salt2, params_.lc, params_.km, params_.client_code, false);
+
+    if (params_.is_client) {
+        tx_keys_ = std::move(k_c2s);
+        rx_keys_ = std::move(k_s2c);
+    } else {
+        tx_keys_ = std::move(k_s2c);
+        rx_keys_ = std::move(k_c2s);
     }
 }
 
@@ -264,6 +255,10 @@ WfpSession::~WfpSession() {
     finish_thread(writer_thread_);
     finish_thread(reader_thread_);
     finish_thread(keepalive_thread_);
+    secure_zero(params_.deriv_array.data(), params_.deriv_array.size() * sizeof(uint64_t));
+    if (params_.service_key) {
+        secure_zero(params_.service_key->bytes.data(), params_.service_key->bytes.size());
+    }
     secure_zero(params_.km.data(), params_.km.size());
     secure_zero(params_.lc.data(), params_.lc.size());
     secure_zero(params_.salt1.data(), params_.salt1.size());
@@ -355,27 +350,13 @@ void WfpSession::writer_loop() {
         bool close_after = false;
 
         {
-            std::shared_lock<std::shared_mutex> clk(crypto_mu_);
-            auto bump_rekey = [&]() {
-                clk.unlock();
-                {
-                    std::unique_lock<std::shared_mutex> ulk(crypto_mu_);
-                    uint32_t next_ep = send_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                    send_bytes_ = 0;
-                    epoch_started_ = std::chrono::steady_clock::now();
-                    if (!params_.is_client && params_.service_key) {
-                        srv_keys_ = std::make_unique<ServerSessionKeys>(combine_session_keys(
-                            params_.deriv_array,
-                            *params_.service_key,
-                            params_.salt1,
-                            params_.salt2,
-                            params_.lc,
-                            params_.client_code,
-                            next_ep));
-                    }
-                    metrics_->rekey_count.fetch_add(1, std::memory_order_relaxed);
-                }
-                clk.lock();
+            auto bump_tx_rekey = [&](const Bytes32& new_km) {
+                uint32_t next_ep = tx_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                tx_keys_ = ratchet_directional_keys(tx_keys_, new_km, next_ep);
+                send_ctr_ = 0;
+                send_bytes_ = 0;
+                epoch_started_ = std::chrono::steady_clock::now();
+                metrics_->rekey_count.fetch_add(1, std::memory_order_relaxed);
             };
 
             for (auto& cmd : batch) {
@@ -383,12 +364,13 @@ void WfpSession::writer_loop() {
                 uint64_t payload_bytes = 0;
 
                 auto encode_one = [&](uint8_t f, uint16_t sid, const uint8_t* body, size_t blen) {
+                    uint32_t ep = tx_epoch_.load(std::memory_order_relaxed);
                     if (params_.is_client) {
                         encode_c_cell_into(
                             write_buf,
                             params_.deriv_array,
-                            params_.salt1,
-                            client_code_c2s_,
+                            tx_keys_,
+                            ep,
                             send_ctr_,
                             f,
                             sid,
@@ -400,10 +382,8 @@ void WfpSession::writer_loop() {
                     } else {
                         encode_s_cell_into(
                             write_buf,
-                            params_.deriv_array,
-                            params_.salt1,
-                            *srv_keys_,
-                            send_epoch_.load(std::memory_order_relaxed),
+                            tx_keys_,
+                            ep,
                             send_ctr_,
                             f,
                             sid,
@@ -446,7 +426,9 @@ void WfpSession::writer_loop() {
                         rbody[0] = op::REKEY;
                         std::memcpy(rbody + 1, new_km.data(), 32);
                         encode_one(flags::CONTROL | flags::REKEY, 0, rbody, sizeof(rbody));
-                        bump_rekey();
+                        bump_tx_rekey(new_km);
+                        secure_zero(new_km.data(), new_km.size());
+                        secure_zero(rbody, sizeof(rbody));
                         break;
                     }
                     case OutboundCmd::Close: {
@@ -470,7 +452,9 @@ void WfpSession::writer_loop() {
                         rbody[0] = op::REKEY;
                         std::memcpy(rbody + 1, new_km.data(), 32);
                         encode_one(flags::CONTROL | flags::REKEY, 0, rbody, sizeof(rbody));
-                        bump_rekey();
+                        bump_tx_rekey(new_km);
+                        secure_zero(new_km.data(), new_km.size());
+                        secure_zero(rbody, sizeof(rbody));
                     }
                 }
             }
@@ -511,7 +495,7 @@ void WfpSession::reader_loop() {
         while (rx_off < rx_len && !closed_.load(std::memory_order_relaxed)) {
             DecodeCellResult dec;
             {
-                std::shared_lock<std::shared_mutex> clk(crypto_mu_);
+                uint32_t ep = rx_epoch_.load(std::memory_order_relaxed);
                 if (!params_.is_client) {
                     dec = decode_c_cell_server(
                         rx_buf.data() + rx_off,
@@ -519,9 +503,8 @@ void WfpSession::reader_loop() {
                         params_.deriv_array,
                         params_.client_id,
                         *params_.service_key,
-                        *srv_keys_,
-                        params_.salt1,
-                        send_epoch_.load(std::memory_order_relaxed),
+                        rx_keys_,
+                        ep,
                         recv_ctr_,
                         params_.max_cell);
                     if (dec.status == ParseStatus::Ok) {
@@ -535,9 +518,8 @@ void WfpSession::reader_loop() {
                     dec = decode_s_cell_client(
                         rx_buf.data() + rx_off,
                         rx_len - rx_off,
-                        params_.deriv_array,
-                        params_.salt1,
-                        client_code_s2c_,
+                        rx_keys_,
+                        ep,
                         recv_ctr_,
                         params_.max_cell);
                     if (dec.status == ParseStatus::Ok) {
@@ -839,20 +821,12 @@ void WfpSession::handle_control(uint16_t sid, uint8_t flags_val, const uint8_t* 
         }
         case op::REKEY: {
             if (plen == 32) {
-                std::unique_lock<std::shared_mutex> clk(crypto_mu_);
-                uint32_t next_ep = send_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
-                send_bytes_ = 0;
-                epoch_started_ = std::chrono::steady_clock::now();
-                if (!params_.is_client && params_.service_key) {
-                    srv_keys_ = std::make_unique<ServerSessionKeys>(combine_session_keys(
-                        params_.deriv_array,
-                        *params_.service_key,
-                        params_.salt1,
-                        params_.salt2,
-                        params_.lc,
-                        params_.client_code,
-                        next_ep));
-                }
+                Bytes32 new_km{};
+                std::memcpy(new_km.data(), payload, 32);
+                uint32_t next_ep = rx_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                rx_keys_ = ratchet_directional_keys(rx_keys_, new_km, next_ep);
+                recv_ctr_ = 0;
+                secure_zero(new_km.data(), new_km.size());
                 metrics_->rekey_count.fetch_add(1, std::memory_order_relaxed);
             }
             break;
@@ -935,7 +909,11 @@ void WfpSession::corrupt_af_for_test() {
 }
 
 uint32_t WfpSession::send_epoch() const {
-    return send_epoch_.load(std::memory_order_relaxed);
+    return tx_epoch_.load(std::memory_order_relaxed);
+}
+
+uint32_t WfpSession::recv_epoch() const {
+    return rx_epoch_.load(std::memory_order_relaxed);
 }
 
 bool WfpSession::is_closed() const {

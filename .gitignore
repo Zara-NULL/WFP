@@ -15,21 +15,61 @@
 *.ilk
 *.exp
 
-# Secrets & runtime config files (NEVER commit real keys)
+# WFP secrets, keys & derived credential JSONs (NEVER commit real keys)
 server-key.json
+*server-key*.json
+*server_key*.json
 client-deriv.json
+*client-deriv*.json
+*client_deriv*.json
+*deriv*.json
 key.json
 *.key.json
+c_test_*.json
 keys/
+secrets/
+certs/
+!examples/*.example.json
+
+# General private keys, certificates & env secrets
 *.pem
 *.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+*.cer
+*.der
+*.priv
+*.secret
 .env
 .env.*
+!.env.example
 
-# Logs & runtime artifacts
+# Memory dumps, packet captures & internal security audits
+*.dmp
+*.mdmp
+*.core
+*.pcap
+*.pcapng
+*.cap
+docs/*AUDIT*.md
+*SECURITY_AUDIT*.md
+
+# Local release archives, logs & runtime artifacts
+*.7z
+*.zip
+*.tar.gz
+*.tgz
+*.rar
 *.log
+*.local
+*.bak
 logs/
 tmp/
+temp/
+wfp_interop_test_tmp/
 dist/
 coverage/
 

@@ -3,10 +3,12 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "wfp/crypto.hpp"
@@ -21,6 +23,7 @@ inline constexpr size_t kMaxCell = 16384;
 inline constexpr size_t kInitWindow = 4 * 1024 * 1024; // 4 MiB credit window for >2Gbps bursts
 inline constexpr size_t kMaxStreams = 1024;
 inline constexpr uint64_t kTimestampToleranceSec = 300;
+inline constexpr uint64_t kDefaultReplayWindowSec = kTimestampToleranceSec * 2 + 60; // 660s >= 2*tol
 
 namespace method {
 inline constexpr uint8_t CONNECT = 0;
@@ -74,24 +77,29 @@ struct AddrBlock {
     static AddrBlock decode(const uint8_t in[24]);
 };
 
+/// Bounded, keyed-SipHash replay cache (default 660s window covering +/-300s clock skew).
 class ReplayCache {
 public:
-    explicit ReplayCache(std::chrono::seconds window = std::chrono::seconds(300))
-        : window_(window) {}
+    explicit ReplayCache(std::chrono::seconds window = std::chrono::seconds(kDefaultReplayWindowSec),
+                         size_t max_entries = 262144);
     bool contains(const Bytes16& item);
     void insert(const Bytes16& item);
+    size_t size();
 
 private:
-    struct KeyHash {
-        size_t operator()(const Bytes16& b) const noexcept {
-            uint64_t v = 0;
-            std::memcpy(&v, b.data(), 8);
-            return static_cast<size_t>(v);
-        }
+    struct SipKeyHash {
+        uint64_t k0 = 0;
+        uint64_t k1 = 0;
+        size_t operator()(const Bytes16& b) const noexcept;
     };
+
+    void prune_locked(std::chrono::steady_clock::time_point now);
+
     std::chrono::seconds window_;
+    size_t max_entries_;
     std::mutex mu_;
-    std::unordered_map<Bytes16, std::chrono::steady_clock::time_point, KeyHash> seen_;
+    std::unordered_map<Bytes16, std::chrono::steady_clock::time_point, SipKeyHash> seen_;
+    std::deque<std::pair<std::chrono::steady_clock::time_point, Bytes16>> order_;
 };
 
 class RateLimiter {
@@ -141,7 +149,6 @@ struct H1Request {
     uint16_t version = kVersion;
 };
 
-/// Client-side H1 builder: embeds DerivArray, uses zero secret keys.
 BuiltH1 build_h1(const H1Request& req);
 
 struct ParsedH1 {
@@ -165,7 +172,6 @@ struct ParseH1Result {
     ParsedH1 ok;
 };
 
-/// Server-side H1 parser: extracts DerivArray, verifies it against ServiceKey, checks timestamp/replay.
 ParseH1Result try_parse_h1(const uint8_t* buf,
                            size_t len,
                            const ServiceKey& service_key,
@@ -215,9 +221,25 @@ ParseH2Result try_parse_h2(const uint8_t* buf,
                            const DerivArray& deriv_array,
                            const Bytes16& salt1);
 
-/// Encodes one C-Cell (client -> server, embeds DerivArray, zero secret keys on client)
-/// or S-Cell (server -> client, server-side AF + AES-256-GCM encryption + deriv framing).
-/// Preserves single-packet format: CTAG(4) | LMASK(2) | PAYLOAD(L-22) | TAG(16).
+struct DecodedCell {
+    size_t consumed = 0;
+    uint8_t flags = 0;
+    uint16_t sid = 0;
+    uint32_t body_offset = 0;
+    uint32_t body_len = 0;
+    size_t pad_len = 0;
+    DerivArray deriv_array{};
+    bool deriv_verified = false;
+    bool af_valid = true;
+};
+
+struct DecodeCellResult {
+    ParseStatus status = ParseStatus::Fail;
+    const char* reason = "unknown";
+    DecodedCell ok;
+};
+
+/// Single-packet wire codecs (real wire AES-256-GCM over CTAG(4)|LMASK(2)|PAYLOAD|TAG(16))
 size_t encode_c_cell_into(std::vector<uint8_t>& out,
                           const DerivArray& deriv,
                           const Bytes16& salt1,
@@ -245,26 +267,6 @@ size_t encode_s_cell_into(std::vector<uint8_t>& out,
                           size_t max_cell,
                           size_t& out_pad_len);
 
-struct DecodedCell {
-    size_t consumed = 0;
-    uint8_t flags = 0;
-    uint16_t sid = 0;
-    uint32_t body_offset = 0;
-    uint32_t body_len = 0;
-    size_t pad_len = 0;
-    DerivArray deriv_array{};
-    bool deriv_verified = false;
-    bool af_valid = true;
-};
-
-struct DecodeCellResult {
-    ParseStatus status = ParseStatus::Fail;
-    const char* reason = "unknown";
-    DecodedCell ok;
-};
-
-/// Server-side decoder for C-Cell: reads embedded DerivArray, compares with ServiceKey,
-/// then decrypts/processes payload using combined ServerSessionKeys (AES-256-GCM).
 DecodeCellResult decode_c_cell_server(uint8_t* buf,
                                       size_t len,
                                       const DerivArray& expected_deriv,
@@ -276,12 +278,55 @@ DecodeCellResult decode_c_cell_server(uint8_t* buf,
                                       uint64_t ctr,
                                       size_t max_cell);
 
-/// Client-side decoder for S-Cell (zero keys on client; verifies DerivArray-derived framing).
 DecodeCellResult decode_s_cell_client(uint8_t* buf,
                                       size_t len,
                                       const DerivArray& deriv,
                                       const Bytes16& salt1,
                                       const Bytes4& expected_code_s2c,
+                                      uint64_t ctr,
+                                      size_t max_cell);
+
+/// High-speed session overloads using pre-expanded DirectionalCellKeys (zero per-cell rekey expansion,
+/// true end-to-end AES-256-GCM, and true cryptographic AF verification).
+size_t encode_c_cell_into(std::vector<uint8_t>& out,
+                          const DerivArray& deriv,
+                          const DirectionalCellKeys& tx_keys,
+                          uint32_t epoch,
+                          uint64_t ctr,
+                          uint8_t flags_val,
+                          uint16_t sid,
+                          const uint8_t* body,
+                          size_t body_len,
+                          PaddingProfile profile,
+                          size_t max_cell,
+                          size_t& out_pad_len);
+
+size_t encode_s_cell_into(std::vector<uint8_t>& out,
+                          const DirectionalCellKeys& tx_keys,
+                          uint32_t epoch,
+                          uint64_t ctr,
+                          uint8_t flags_val,
+                          uint16_t sid,
+                          const uint8_t* body,
+                          size_t body_len,
+                          PaddingProfile profile,
+                          size_t max_cell,
+                          size_t& out_pad_len);
+
+DecodeCellResult decode_c_cell_server(uint8_t* buf,
+                                      size_t len,
+                                      const DerivArray& expected_deriv,
+                                      uint64_t client_id,
+                                      const ServiceKey& service_key,
+                                      const DirectionalCellKeys& rx_keys,
+                                      uint32_t epoch,
+                                      uint64_t ctr,
+                                      size_t max_cell);
+
+DecodeCellResult decode_s_cell_client(uint8_t* buf,
+                                      size_t len,
+                                      const DirectionalCellKeys& rx_keys,
+                                      uint32_t epoch,
                                       uint64_t ctr,
                                       size_t max_cell);
 

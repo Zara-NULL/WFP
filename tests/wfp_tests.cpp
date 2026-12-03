@@ -65,10 +65,62 @@ void test_nist_aes256_gcm() {
     CHECK(gcm.open_detached(iv, aad, 20, buf, 60, tag));
     CHECK(std::memcmp(buf, pt, 60) == 0);
 
-    // Tamper tag must fail authentication
+    // Tamper tag or ciphertext must fail authentication
     tag[0] ^= 0x01;
     CHECK(!gcm.open_detached(iv, aad, 20, buf, 60, tag));
-    std::cout << "PASS  1. NIST SP 800-38D AES-256-GCM Test Case 16\n";
+    tag[0] ^= 0x01;
+
+    // Constant-time table-free portable AES-256-GCM fallback must also match NIST Test Case 16
+    wfp::Aes256GcmKey gcm_port(key, true);
+    std::memcpy(buf, pt, 60);
+    std::memset(tag, 0, sizeof(tag));
+    gcm_port.seal_detached(iv, aad, 20, buf, 60, tag);
+    CHECK(std::memcmp(buf, expected_ct, 60) == 0);
+    CHECK(std::memcmp(tag, expected_tag, 16) == 0);
+    CHECK(gcm_port.open_detached(iv, aad, 20, buf, 60, tag));
+    CHECK(std::memcmp(buf, pt, 60) == 0);
+    buf[10] ^= 0x80;
+    CHECK(!gcm_port.open_detached(iv, aad, 20, buf, 60, tag));
+
+    // Verify constant-time AES S-box key spots & bijectivity
+    CHECK(wfp::aes_sbox_ct_for_test(0x00) == 0x63);
+    CHECK(wfp::aes_sbox_ct_for_test(0x01) == 0x7c);
+    CHECK(wfp::aes_sbox_ct_for_test(0x53) == 0xed);
+    CHECK(wfp::aes_sbox_ct_for_test(0xff) == 0x16);
+    std::set<uint8_t> sbox_imgs;
+    for (int i = 0; i < 256; ++i) sbox_imgs.insert(wfp::aes_sbox_ct_for_test(static_cast<uint8_t>(i)));
+    CHECK(sbox_imgs.size() == 256);
+
+    // Standard SHA-256 ("abc"), HMAC-SHA256 (RFC 4231 TC1), HKDF (RFC 5869 TC1), BLAKE2s-256 (RFC 7693)
+    const uint8_t abc[] = {'a', 'b', 'c'};
+    auto sha_abc = wfp::sha256(abc, 3);
+    CHECK(wfp::to_hex(sha_abc.data(), 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    uint8_t hkey[20];
+    std::memset(hkey, 0x0b, 20);
+    const uint8_t hmsg[] = "Hi There";
+    auto hmac_tc1 = wfp::hmac_sha256(hkey, 20, hmsg, 8);
+    CHECK(wfp::to_hex(hmac_tc1.data(), 32) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+
+    uint8_t ikm[22], salt[13], info[10], okm[42];
+    std::memset(ikm, 0x0b, 22);
+    for (size_t i = 0; i < 13; ++i) salt[i] = static_cast<uint8_t>(i);
+    for (size_t i = 0; i < 10; ++i) info[i] = static_cast<uint8_t>(0xf0 + i);
+    auto prk = wfp::hkdf_extract(salt, 13, ikm, 22);
+    CHECK(wfp::to_hex(prk.data(), 32) == "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+    wfp::hkdf_expand(prk.data(), 32, info, 10, okm, 42);
+    CHECK(wfp::to_hex(okm, 42) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865");
+
+    auto b2_empty = wfp::blake2s_256(nullptr, 0);
+    CHECK(wfp::to_hex(b2_empty.data(), 32) == "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9");
+    auto b2k1 = wfp::blake2s_256_keyed(key, 32, abc, 3);
+    auto b2k2 = wfp::blake2s_256_keyed(key, 32, abc, 3);
+    uint8_t key2[32];
+    std::memcpy(key2, key, 32);
+    key2[0] ^= 1;
+    auto b2k3 = wfp::blake2s_256_keyed(key2, 32, abc, 3);
+    CHECK(b2k1 == b2k2 && b2k1 != b2k3);
+    std::cout << "PASS  1. NIST AES-256-GCM (AES-NI + CT-Portable) & RFC Hash/MAC/KDF KATs\n";
 }
 
 void test_deriv_array_verify_and_combine() {
@@ -488,7 +540,7 @@ void test_mandatory_2gbps_qos_gate() {
 
 void test_cross_platform_wire_interop() {
     namespace fs = std::filesystem;
-    fs::path tmp_dir = fs::temp_directory_path() / "wfp_interop_test";
+    fs::path tmp_dir = fs::current_path() / "wfp_interop_test_tmp";
     fs::create_directories(tmp_dir);
 
     auto srv = wfp::ServerKeyConfig::generate();
@@ -597,18 +649,126 @@ void test_sustained_qos_stress() {
     std::cout << "PASS  8. Sustained Toggleable Stress (1.5s continuous): " << last.cumulative_gate.summary() << "\n";
 }
 
+void test_wire_aead_ratchet_replay_and_ssrf() {
+    auto srv_key = wfp::ServerKeyConfig::generate();
+    auto cli_deriv = wfp::ClientDerivConfig::issue_for(srv_key, 512);
+
+    wfp::Bytes16 s1{}, s2{}, lc{};
+    wfp::Bytes32 km{};
+    wfp::Bytes8 cc{};
+    wfp::csprng_bytes(s1.data(), 16);
+    wfp::csprng_bytes(s2.data(), 16);
+    wfp::csprng_bytes(lc.data(), 16);
+    wfp::csprng_bytes(km.data(), 32);
+    wfp::csprng_bytes(cc.data(), 8);
+
+    auto tx_c2s = wfp::derive_directional_keys(cli_deriv.deriv_array, s1, s2, lc, km, cc, true);
+    auto rx_c2s = wfp::derive_directional_keys(cli_deriv.deriv_array, s1, s2, lc, km, cc, true);
+    auto tx_s2c = wfp::derive_directional_keys(cli_deriv.deriv_array, s1, s2, lc, km, cc, false);
+    auto rx_s2c = wfp::derive_directional_keys(cli_deriv.deriv_array, s1, s2, lc, km, cc, false);
+
+    // 1. Wire AEAD tamper rejection on C-Cell and S-Cell
+    std::vector<uint8_t> pkt;
+    size_t pad_len = 0;
+    const uint8_t payload[] = "end-to-end-gcm-authenticated";
+    wfp::encode_c_cell_into(pkt, cli_deriv.deriv_array, tx_c2s, 0, 7, wfp::flags::PROXY, 3,
+                            payload, sizeof(payload) - 1, wfp::PaddingProfile::Off, wfp::kMaxCell, pad_len);
+    std::vector<uint8_t> tampered_ct = pkt;
+    tampered_ct[12] ^= 0x01;
+    CHECK(wfp::decode_c_cell_server(tampered_ct.data(), tampered_ct.size(), cli_deriv.deriv_array, 512,
+                                    srv_key.service_key, rx_c2s, 0, 7, wfp::kMaxCell).status == wfp::ParseStatus::Fail);
+    std::vector<uint8_t> tampered_tag = pkt;
+    tampered_tag.back() ^= 0x80;
+    CHECK(wfp::decode_c_cell_server(tampered_tag.data(), tampered_tag.size(), cli_deriv.deriv_array, 512,
+                                    srv_key.service_key, rx_c2s, 0, 7, wfp::kMaxCell).status == wfp::ParseStatus::Fail);
+    auto ok_c = wfp::decode_c_cell_server(pkt.data(), pkt.size(), cli_deriv.deriv_array, 512,
+                                          srv_key.service_key, rx_c2s, 0, 7, wfp::kMaxCell);
+    CHECK(ok_c.status == wfp::ParseStatus::Ok);
+    CHECK(std::memcmp(pkt.data() + ok_c.ok.body_offset, payload, sizeof(payload) - 1) == 0);
+
+    std::vector<uint8_t> spkt;
+    wfp::encode_s_cell_into(spkt, tx_s2c, 0, 9, wfp::flags::PROXY, 3,
+                            payload, sizeof(payload) - 1, wfp::PaddingProfile::Off, wfp::kMaxCell, pad_len);
+    std::vector<uint8_t> spkt_bad = spkt;
+    spkt_bad.back() ^= 0x04;
+    CHECK(wfp::decode_s_cell_client(spkt_bad.data(), spkt_bad.size(), rx_s2c, 0, 9, wfp::kMaxCell).status == wfp::ParseStatus::Fail);
+    auto ok_s = wfp::decode_s_cell_client(spkt.data(), spkt.size(), rx_s2c, 0, 9, wfp::kMaxCell);
+    CHECK(ok_s.status == wfp::ParseStatus::Ok && ok_s.ok.af_valid);
+
+    // 2. Ratchet key separation: epoch 1 key rejects epoch 0 ciphertext and vice-versa
+    wfp::Bytes32 new_km{};
+    wfp::csprng_bytes(new_km.data(), 32);
+    auto next_tx = wfp::ratchet_directional_keys(tx_c2s, new_km, 1);
+    auto next_rx = wfp::ratchet_directional_keys(rx_c2s, new_km, 1);
+    std::vector<uint8_t> ep1_pkt;
+    wfp::encode_c_cell_into(ep1_pkt, cli_deriv.deriv_array, next_tx, 1, 0, wfp::flags::PROXY, 1,
+                            payload, sizeof(payload) - 1, wfp::PaddingProfile::Off, wfp::kMaxCell, pad_len);
+    std::vector<uint8_t> ep1_copy = ep1_pkt;
+    CHECK(wfp::decode_c_cell_server(ep1_copy.data(), ep1_copy.size(), cli_deriv.deriv_array, 512,
+                                    srv_key.service_key, rx_c2s, 1, 0, wfp::kMaxCell).status == wfp::ParseStatus::Fail);
+    CHECK(wfp::decode_c_cell_server(ep1_pkt.data(), ep1_pkt.size(), cli_deriv.deriv_array, 512,
+                                    srv_key.service_key, next_rx, 1, 0, wfp::kMaxCell).status == wfp::ParseStatus::Ok);
+
+    // 3. Bounded SipHash ReplayCache & authenticated RESUME ticket
+    wfp::ReplayCache rc(std::chrono::seconds(660), 4);
+    for (int i = 0; i < 10; ++i) {
+        wfp::Bytes16 item{};
+        wfp::csprng_bytes(item.data(), 16);
+        rc.insert(item);
+        CHECK(rc.contains(item));
+    }
+    CHECK(rc.size() <= 4);
+
+    auto ticket = wfp::issue_lc_ticket(srv_key.service_key, 512);
+    CHECK(wfp::verify_lc_ticket(ticket, 512, srv_key.service_key));
+    CHECK(!wfp::verify_lc_ticket(ticket, 513, srv_key.service_key));
+    ticket[15] ^= 0x01;
+    CHECK(!wfp::verify_lc_ticket(ticket, 512, srv_key.service_key));
+
+    // 4. Server SSRF private-target blocking
+    LocalTcpEcho echo;
+    wfp::ServerConfig sc;
+    sc.listen_addr = "127.0.0.1:0";
+    sc.keys = srv_key;
+    sc.keepalive_enabled = false;
+    sc.block_private_targets = true;
+    auto srv = wfp::start_server(sc);
+
+    wfp::ClientConfig cc_cfg;
+    cc_cfg.server_addr = srv->addr();
+    cc_cfg.deriv = cli_deriv;
+    cc_cfg.keepalive_enabled = false;
+    auto conn = wfp::connect_client(cc_cfg);
+    bool ssrf_blocked = false;
+    try {
+        conn.session->open_stream(echo.addr, true, false);
+    } catch (...) {
+        ssrf_blocked = true;
+    }
+    CHECK(ssrf_blocked);
+    conn.session->close();
+    srv->shutdown();
+    std::cout << "PASS  9. End-to-End Wire AEAD + Rekey Ratchet + ReplayCache + RESUME Ticket + SSRF Guard\n";
+}
+
 } // namespace
 
 int main() {
     std::cout << std::unitbuf;
-    test_nist_aes256_gcm();
-    test_deriv_array_verify_and_combine();
-    test_socks5_multistream_rekey_direct_version();
-    test_three_hop_circuit();
-    test_active_probing_and_statistical_dpi();
-    test_mandatory_2gbps_qos_gate();
-    test_cross_platform_wire_interop();
-    test_sustained_qos_stress();
+    try {
+        test_nist_aes256_gcm();
+        test_deriv_array_verify_and_combine();
+        test_socks5_multistream_rekey_direct_version();
+        test_three_hop_circuit();
+        test_active_probing_and_statistical_dpi();
+        test_mandatory_2gbps_qos_gate();
+        test_cross_platform_wire_interop();
+        test_sustained_qos_stress();
+        test_wire_aead_ratchet_replay_and_ssrf();
+    } catch (const std::exception& ex) {
+        std::cerr << "UNCAUGHT EXCEPTION: " << ex.what() << "\n";
+        return 1;
+    }
     std::cout << "\nALL C++ WFP TESTS AND MANDATORY QOS GATES PASSED\n";
     return 0;
 }

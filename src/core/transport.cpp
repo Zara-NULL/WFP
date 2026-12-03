@@ -253,6 +253,99 @@ std::string peer_ip_string(const struct sockaddr_storage& ss) {
     return "unknown";
 }
 
+bool is_disallowed_target_addr(const struct addrinfo* ai, bool block_private) {
+    if (!ai || !ai->ai_addr) return true;
+    if (ai->ai_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(ai->ai_addr);
+        uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        // Always block cloud instance metadata endpoint 169.254.169.254
+        if (ip == 0xA9FEA9FEu) return true;
+        if (!block_private) return false;
+        if ((ip & 0xFF000000u) == 0x00000000u) return true; // 0.0.0.0/8
+        if ((ip & 0xFF000000u) == 0x7F000000u) return true; // 127.0.0.0/8
+        if ((ip & 0xFF000000u) == 0x0A000000u) return true; // 10.0.0.0/8
+        if ((ip & 0xFFF00000u) == 0xAC100000u) return true; // 172.16.0.0/12
+        if ((ip & 0xFFFF0000u) == 0xC0A80000u) return true; // 192.168.0.0/16
+        if ((ip & 0xFFFF0000u) == 0xA9FE0000u) return true; // 169.254.0.0/16 link-local
+        return false;
+    }
+    if (ai->ai_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(ai->ai_addr);
+        const uint8_t* b = sin6->sin6_addr.s6_addr;
+        // IPv4-mapped ::ffff:169.254.169.254
+        static constexpr uint8_t kV4MappedPrefix[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+        if (std::memcmp(b, kV4MappedPrefix, 12) == 0) {
+            uint32_t ip4 = (static_cast<uint32_t>(b[12]) << 24) |
+                           (static_cast<uint32_t>(b[13]) << 16) |
+                           (static_cast<uint32_t>(b[14]) << 8) |
+                           static_cast<uint32_t>(b[15]);
+            if (ip4 == 0xA9FEA9FEu) return true;
+            if (!block_private) return false;
+            if ((ip4 & 0xFF000000u) == 0x7F000000u ||
+                (ip4 & 0xFF000000u) == 0x0A000000u ||
+                (ip4 & 0xFFF00000u) == 0xAC100000u ||
+                (ip4 & 0xFFFF0000u) == 0xC0A80000u ||
+                (ip4 & 0xFFFF0000u) == 0xA9FE0000u) {
+                return true;
+            }
+            return false;
+        }
+        if (!block_private) return false;
+        bool is_loopback = std::all_of(b, b + 15, [](uint8_t x) { return x == 0; }) && b[15] == 1;
+        bool is_unspec = std::all_of(b, b + 16, [](uint8_t x) { return x == 0; });
+        bool is_ula = (b[0] & 0xFE) == 0xFC;
+        bool is_link_local = b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
+        return is_loopback || is_unspec || is_ula || is_link_local;
+    }
+    return block_private;
+}
+
+std::shared_ptr<ByteChannel> tcp_connect_channel_checked(const std::string& host,
+                                                         uint16_t port,
+                                                         int timeout_ms,
+                                                         bool block_private) {
+    ensure_sockets_init();
+    struct addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    std::string port_str = std::to_string(port);
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), port_str.c_str(), &hints, &res) != 0 || !res) {
+        return nullptr;
+    }
+    NativeSock out = kInvalidSock;
+    for (auto* p = res; p != nullptr; p = p->ai_next) {
+        if (is_disallowed_target_addr(p, block_private)) {
+            continue;
+        }
+        NativeSock s = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        if (s == kInvalidSock) continue;
+#if defined(_WIN32)
+        DWORD tv = static_cast<DWORD>(timeout_ms);
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+#else
+        struct timeval tv{static_cast<time_t>(timeout_ms / 1000), static_cast<suseconds_t>((timeout_ms % 1000) * 1000)};
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+        if (::connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) {
+#if defined(_WIN32)
+            DWORD zero = 0;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&zero), sizeof(zero));
+#else
+            struct timeval zero{0, 0};
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &zero, sizeof(zero));
+#endif
+            tune_socket(s);
+            out = s;
+            break;
+        }
+        close_native_socket(s);
+    }
+    freeaddrinfo(res);
+    if (out == kInvalidSock) return nullptr;
+    return std::make_shared<TcpChannel>(out);
+}
+
 void bridge_stream_to_channel(std::shared_ptr<WfpStream> stream, std::shared_ptr<ByteChannel> chan) {
     auto t1 = std::thread([stream, chan]() {
         std::vector<uint8_t> buf(256 * 1024);
@@ -492,8 +585,11 @@ static void handle_server_client(NativeSock client_sock,
     rep.status_code = status::OK;
     rep.profile = cfg.profile;
     rep.deriv_array = h1.deriv_array;
-    if (h1.req.method == method::RESUME && h1.req.resume_lc) {
+    if (h1.req.method == method::RESUME && h1.req.resume_lc &&
+        verify_lc_ticket(*h1.req.resume_lc, h1.client_id, cfg.keys.service_key)) {
         rep.lc = *h1.req.resume_lc;
+    } else {
+        rep.lc = issue_lc_ticket(cfg.keys.service_key, h1.client_id);
     }
     if (!cfg.circuit_only && !cfg.exit_addr.empty()) {
         std::string eh;
@@ -535,22 +631,23 @@ static void handle_server_client(NativeSock client_sock,
     sp.circuit_mode = cfg.circuit_only;
 
     bool circuit_only = cfg.circuit_only;
-    OpenStreamFn on_open = [circuit_only](std::shared_ptr<WfpStream> stream, const std::string& target, bool proxy) {
+    bool block_priv = cfg.block_private_targets;
+    OpenStreamFn on_open = [circuit_only, block_priv](std::shared_ptr<WfpStream> stream, const std::string& target, bool proxy) {
         if (circuit_only && !proxy) return false;
         std::string th;
         uint16_t tp = 0;
         if (!parse_host_port(target, th, tp)) return false;
-        auto target_chan = tcp_connect_channel(th, tp, 5000);
+        auto target_chan = tcp_connect_channel_checked(th, tp, 5000, block_priv);
         if (!target_chan) return false;
         bridge_stream_to_channel(std::move(stream), std::move(target_chan));
         return true;
     };
 
-    ExtendStreamFn on_extend = [](std::shared_ptr<WfpStream> stream, const std::string& next_hop) {
+    ExtendStreamFn on_extend = [block_priv](std::shared_ptr<WfpStream> stream, const std::string& next_hop) {
         std::string nh;
         uint16_t np = 0;
         if (!parse_host_port(next_hop, nh, np)) return false;
-        auto next_chan = tcp_connect_channel(nh, np, 5000);
+        auto next_chan = tcp_connect_channel_checked(nh, np, 5000, block_priv);
         if (!next_chan) return false;
         bridge_stream_to_channel(std::move(stream), std::move(next_chan));
         return true;
